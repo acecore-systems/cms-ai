@@ -1,3 +1,4 @@
+import { rankSourcePaths } from "./source-ranking.mjs";
 import { execFile } from "node:child_process";
 import {
   cp,
@@ -320,17 +321,10 @@ async function prepareConversationBranch(job, policy) {
 
 async function collectSourceFiles(job, policy) {
   const allPaths = await walkDirectory(workspace);
-  const words = String(job.instruction || "")
-    .toLowerCase()
-    .split(/[^a-z0-9_-]+/)
-    .filter((word) => word.length >= 3);
-  const candidates = allPaths
-    .filter((path) => isSourcePath(path, policy))
-    .sort(
-      (left, right) =>
-        scorePath(right, words) - scorePath(left, words) ||
-        left.localeCompare(right),
-    );
+  const candidates = rankSourcePaths(
+    allPaths.filter((path) => isSourcePath(path, policy)),
+    job.instruction,
+  );
   const files = [];
   let totalBytes = 0;
 
@@ -380,18 +374,6 @@ async function walkDirectory(root, directory = root) {
   }
 
   return paths;
-}
-
-function scorePath(path, words) {
-  const lower = path.toLowerCase();
-  let score = 0;
-  if (lower.includes("/pages/")) score += 20;
-  if (lower.includes("/content/")) score += 15;
-  if (lower.includes("/components/")) score += 8;
-  if (lower.includes("/layouts/")) score += 8;
-  if (lower.includes("/styles/")) score += 6;
-  for (const word of words) if (lower.includes(word)) score += 10;
-  return score;
 }
 
 async function applyChanges(changes, policy) {
