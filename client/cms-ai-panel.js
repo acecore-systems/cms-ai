@@ -19,6 +19,7 @@
   panel.innerHTML = [
     '<header class="cms-ai-panel__header">',
     '  <div class="cms-ai-panel__title-row"><h2>CMS AI</h2><span class="cms-ai-role" hidden></span></div>',
+    '  <button class="cms-ai-new-conversation" type="button" hidden>＋ 新規</button>',
     '  <button class="cms-ai-history-toggle" type="button" aria-expanded="false" aria-controls="cms-ai-history" hidden>会話履歴</button>',
     '  <button class="cms-ai-panel__close" type="button" aria-label="CMS AIパネルを閉じる">×</button>',
     "</header>",
@@ -26,7 +27,6 @@
     '<div class="cms-ai-panel__body" hidden>',
     '  <div class="cms-ai-conversation-bar" id="cms-ai-history" hidden>',
     '    <label>会話履歴<select class="cms-ai-conversation-select" aria-label="会話履歴"><option value="">新しい会話</option></select></label>',
-    '    <button class="cms-ai-new-conversation" type="button">＋ 新規</button>',
     "  </div>",
     '  <ol class="cms-ai-messages" aria-live="polite"></ol>',
     '  <form class="cms-ai-form">',
@@ -184,6 +184,7 @@
   function showConversationUi() {
     auth.hidden = true;
     body.hidden = false;
+    newConversation.hidden = false;
     historyToggle.hidden = false;
     roleBadge.hidden = false;
     roleBadge.textContent = session?.role || "chat";
@@ -195,6 +196,7 @@
   function showAuthentication(error) {
     session = null;
     body.hidden = true;
+    newConversation.hidden = true;
     historyToggle.hidden = true;
     auth.hidden = false;
     authMessage.textContent = readError(
