@@ -6,7 +6,7 @@ export type CommandSpec = {
 export type SiteConfig = {
   branch: string;
   canonicalUrl: string;
-  cmsEditorGuide?: string;
+  cmsEditor?: { product: string; entry: string; configPath: string };
   defaultAccessAudiences: readonly string[];
   displayName: string;
   hostnames: readonly string[];
@@ -57,8 +57,11 @@ export const SITES = [
   {
     branch: "main",
     canonicalUrl: "https://cherry.acecore.net/",
-    cmsEditorGuide:
-      "Cherryの管理画面は /admin/ のSveltia CMS。投稿方法を尋ねた編集者には、画面でできる操作を最初に短く案内する。ブログ記事は、AIパネルを閉じ、管理画面の「ブログ」で新規記事を作成し、「タイトル」「本文」を入力する。「公開日」「サムネイル」は必要に応じて設定できる。内容を確認して保存すると本番サイトの更新が始まる。CMS操作の質問では、ファイルの作成や画像パスの入力を求めない。候補ソースに管理画面が含まれない場合もこの手順を使う。",
+    cmsEditor: {
+      product: "Sveltia CMS",
+      entry: "/admin/",
+      configPath: "public/admin/config.yml",
+    },
     defaultAccessAudiences: [
       "4bb38bad64a6d2b8825d8f7428c9f4432641afaa65308e168e2499a9ae61b523",
     ],

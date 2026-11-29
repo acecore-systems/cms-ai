@@ -80,6 +80,7 @@ async function readRunnerJob(
       packageDirectory: identity.site.packageDirectory,
       projectRoot: identity.site.projectRoot,
       repository: identity.site.repository,
+      editorConfigPath: identity.site.cmsEditor?.configPath,
       sourcePrefixes: identity.site.sourcePrefixes,
       validationCommands: identity.site.validationCommands,
       writablePrefixes: identity.site.writablePrefixes,
@@ -120,7 +121,10 @@ async function executeInference(
     job,
     body.files as unknown,
     conversationJobs,
-    validationFeedback || undefined,
+    {
+      validationFeedback: validationFeedback || undefined,
+      editorConfig: body.editorConfig,
+    },
   );
 
   if (result.changes.length === 0) {

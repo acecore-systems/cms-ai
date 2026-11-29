@@ -49,35 +49,68 @@ it.each([
 });
 
 describe("CMS inference", () => {
-  it("Cherryの管理画面を候補に含めずブログの投稿操作を案内できる", async () => {
-    const cherry = getSiteById("homepage-cherry")!;
-    const run = vi.fn().mockResolvedValue({
-      choices: [
+  it.each([
+    ["活動記録", "写真説明", true],
+    ["教室だより", "取材日", false],
+  ] as const)(
+    "編集者への案内は現在の設定 %s に基づく",
+    async (collection, field, create) => {
+      const cherry = getSiteById("homepage-cherry")!;
+      const run = vi.fn().mockResolvedValue({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                changes: [],
+                clarification: "確認しました。",
+                summary: "",
+              }),
+            },
+          },
+        ],
+      });
+      mockCmsResponse(run);
+      const yaml = JSON.stringify({
+        backend: { token: "backend-only-marker" },
+        collections: [
+          {
+            name: "blog",
+            label: collection,
+            create,
+            fields: [{ name: "new-field", label: field, widget: "string" }],
+          },
+        ],
+      });
+      await runInference(
+        {} as AppEnv,
+        cherry,
+        job({ siteId: cherry.id, instruction: "管理画面から記事を作るには？" }),
+        Array.from({ length: 80 }, (_, i) => ({
+          path: `src/pages/page-${i}.astro`,
+          content: "<main/>",
+        })),
+        [],
         {
-          message: {
-            content: JSON.stringify({
-              changes: [],
-              clarification: "「ブログ」で新規記事を作成できます。",
-              summary: "",
-            }),
+          editorConfig: {
+            path: cherry.cmsEditor!.configPath,
+            revision: "b".repeat(40),
+            yaml,
           },
         },
-      ],
-    });
-    mockCmsResponse(run);
-    await runInference(
-      {} as AppEnv,
-      cherry,
-      job({ siteId: cherry.id, instruction: "ブログの投稿方法を教えて" }),
-      [{ path: "src/pages/index.astro", content: "<main/>" }],
-      [],
-    );
-    const system = run.mock.calls[0][0].messages[0];
-    expect(system.role).toBe("system");
-    expect(system.content).toContain("Sveltia CMS");
-    expect(system.content).toContain("「ブログ」で新規記事を作成");
-    expect(site.cmsEditorGuide).toBeUndefined();
-  });
+      );
+      const messages = run.mock.calls[0][0].messages;
+      expect(messages.at(-1).content).toContain(
+        JSON.stringify({
+          label: collection,
+          create,
+          fields: [{ label: field, widget: "string", required: true }],
+        }),
+      );
+      expect(messages.at(-1).content).toContain("b".repeat(40));
+      expect(messages[0].content).not.toContain(collection);
+      expect(JSON.stringify(messages)).not.toContain("backend-only-marker");
+    },
+  );
 
   it.each([
     ["low", "low"],
@@ -116,7 +149,7 @@ describe("CMS inference", () => {
         job({ reasoningEffort: effort }),
         [{ content: "<main>before</main>\n", path: change.path }],
         [],
-        "見出しはmain内だけを修正してください。",
+        { validationFeedback: "見出しはmain内だけを修正してください。" },
       );
       expect(run).toHaveBeenCalledTimes(1);
       const [input] = run.mock.calls[0];
