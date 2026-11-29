@@ -121,9 +121,9 @@ async function main() {
     if (!changedPaths.length) {
       await updateStatus({
         assistantMessage:
-          result.summary || "現在の内容に追加のファイル変更はありません。",
+          "現在の内容と変更案に差分がありません。今回の依頼による追加のファイル変更はありません。",
         status: "responded",
-        summary: result.summary || "追加のファイル変更はありません。",
+        summary: "追加のファイル変更はありません。",
       });
       return;
     }
