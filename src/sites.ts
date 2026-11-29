@@ -1,3 +1,6 @@
+import type { EditorAssertionSecretName } from "./env.ts";
+import type { Role } from "./models.ts";
+
 export type CommandSpec = {
   args: readonly string[];
   command: string;
@@ -8,6 +11,12 @@ export type SiteConfig = {
   canonicalUrl: string;
   defaultAccessAudiences: readonly string[];
   displayName: string;
+  // 設定があるサイトだけ、Access JWTの代わりに署名ヘッダーを受け付ける。
+  editorAssertion?: {
+    principalDomain: string;
+    role: Role;
+    secretName: EditorAssertionSecretName;
+  };
   hostnames: readonly string[];
   id: string;
   packageDirectory: string;
@@ -79,6 +88,11 @@ export const SITES = [
     canonicalUrl: "https://acecore.net/",
     defaultAccessAudiences: [],
     displayName: "Acecore",
+    editorAssertion: {
+      principalDomain: "ad.acecore.dev",
+      role: "editor",
+      secretName: "CMS_AI_EDITOR_ASSERTION_SECRET_ACECORE_NET",
+    },
     hostnames: [
       "acecore.net",
       "www.acecore.net",
