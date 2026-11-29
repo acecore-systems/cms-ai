@@ -1116,7 +1116,11 @@ async function runCommand(command, args, options = {}) {
     });
     return {
       ok: true,
-      output: String(result.stdout || "") + String(result.stderr || ""),
+      // gh emits human-readable hints to stderr even for successful JSON calls.
+      output:
+        command === "gh"
+          ? String(result.stdout || "")
+          : String(result.stdout || "") + String(result.stderr || ""),
     };
   } catch (error) {
     return {
