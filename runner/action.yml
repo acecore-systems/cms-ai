@@ -1,6 +1,10 @@
 name: Acecore CMS AI runner
 description: CMS AIの会話ジョブを検証し、確認用Pull Requestへ反映します。
 inputs:
+  merge-after-preview:
+    description: 許可されたサイトでPagesプレビュー成功後にマージする
+    required: false
+    default: "false"
   job-id:
     description: CMS AI job ID
     required: true
@@ -19,6 +23,7 @@ runs:
       shell: bash
       env:
         CMS_AI_JOB_ID: ${{ inputs.job-id }}
+        CMS_AI_MERGE_AFTER_PREVIEW: ${{ inputs.merge-after-preview }}
         CMS_AI_RUNNER_AUDIENCE: ${{ inputs.runner-audience }}
         CMS_AI_RUNNER_URL: ${{ inputs.runner-url }}
       run: node "$GITHUB_ACTION_PATH/index.mjs" "$CMS_AI_JOB_ID"

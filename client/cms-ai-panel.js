@@ -189,7 +189,9 @@
     roleBadge.hidden = false;
     roleBadge.textContent = session?.role || "chat";
     capability.textContent = session?.capabilities?.edit
-      ? "サイト変更を依頼すると、確認用Pull Requestを作成します。自動マージはしません。"
+      ? session.capabilities.mergeAfterPreview
+        ? "サイト変更は、検証とプレビューが成功すると自動マージし、公開に進みます。"
+        : "サイト変更を依頼すると、確認用Pull Requestを作成します。自動マージはしません。"
       : "この権限は相談専用です。ファイル変更やPull Request作成は行いません。";
   }
 

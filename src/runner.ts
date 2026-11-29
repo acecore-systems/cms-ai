@@ -9,7 +9,7 @@ import {
   requiredText,
 } from "./http.ts";
 import { runInference } from "./inference.ts";
-import { JOB_STATUSES, type Job, type JobStatus } from "./models.ts";
+import { canEdit, JOB_STATUSES, type Job, type JobStatus } from "./models.ts";
 import { authenticateRunner, type RunnerIdentity } from "./oidc.ts";
 import { isSiteWritablePath, normalizeRepositoryPath } from "./sites.ts";
 
@@ -20,15 +20,16 @@ const RUNNER_STATUSES = new Set<JobStatus>([
   "responded",
   "failed",
   "pr_created",
+  "merged",
 ]);
 const TRANSITIONS: Record<JobStatus, readonly JobStatus[]> = {
   failed: [],
   merged: [],
-  pr_created: [],
+  pr_created: ["merged"],
   queued: ["running", "failed"],
   responded: [],
   running: ["running", "validating", "responded", "failed"],
-  validating: ["running", "validating", "pr_created", "failed"],
+  validating: ["running", "validating", "pr_created", "merged", "failed"],
 };
 
 export async function handleRunnerRequest(request: Request, env: AppEnv) {
@@ -42,7 +43,7 @@ export async function handleRunnerRequest(request: Request, env: AppEnv) {
 
   if (route.kind === "job") {
     if (request.method !== "GET") return methodNotAllowed(["GET"]);
-    return await readRunnerJob(env, identity, route.jobId);
+    return await readRunnerJob(request, env, identity, route.jobId);
   }
 
   if (route.kind === "inference") {
@@ -55,6 +56,7 @@ export async function handleRunnerRequest(request: Request, env: AppEnv) {
 }
 
 async function readRunnerJob(
+  request: Request,
   env: AppEnv,
   identity: RunnerIdentity,
   jobId: string,
@@ -74,7 +76,10 @@ async function readRunnerJob(
       turnNumber: job.turnNumber,
     },
     policy: {
-      autoMergeEnabled: false,
+      autoMergeEnabled:
+        identity.site.mergeAfterPagesPreview === true &&
+        canEdit(job.requestedRole) &&
+        new URL(request.url).searchParams.get("merge") === "pages",
       baseBranch: identity.site.branch,
       canonicalUrl: identity.site.canonicalUrl,
       packageDirectory: identity.site.packageDirectory,
@@ -160,6 +165,16 @@ async function updateRunnerStatus(
   const job = await getAuthorizedJob(env, identity, jobId);
   const body = await readJsonObject(request);
   const status = parseRunnerStatus(body.status);
+
+  if (
+    status === "merged" &&
+    (!identity.site.mergeAfterPagesPreview ||
+      !canEdit(job.requestedRole) ||
+      !job.prUrl ||
+      body.prUrl !== job.prUrl)
+  ) {
+    throw new HttpError(403, "この変更のマージを確認できません。");
+  }
 
   if (!TRANSITIONS[job.status].includes(status)) {
     throw new HttpError(409, "CMS AIジョブの状態遷移を確認してください。");

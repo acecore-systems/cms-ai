@@ -239,6 +239,9 @@ function sessionResponse(request: Request, identity: SiteIdentity) {
 
   return json({
     capabilities: {
+      mergeAfterPreview:
+        identity.site.mergeAfterPagesPreview === true &&
+        canEdit(identity.membership.role),
       edit: canEdit(identity.membership.role),
       manage: identity.membership.role === "admin",
     },
@@ -250,13 +253,14 @@ function sessionResponse(request: Request, identity: SiteIdentity) {
   });
 }
 
-function serializeJob(job: Job) {
+export function serializeJob(job: Job) {
+  const messages = jobMessages(job);
   return {
     attachments: job.attachments.map((attachment) => ({
       ...attachment,
       url: `${PREFIX}jobs/${job.id}/images/${attachment.id}`,
     })),
-    assistantMessage: job.assistantMessage,
+    assistantMessage: messages.assistantMessage,
     changedPaths: job.changedPaths,
     clarification: job.clarification,
     conversationId: job.conversationId,
@@ -267,10 +271,44 @@ function serializeJob(job: Job) {
     prUrl: job.prUrl,
     reasoningEffort: job.reasoningEffort,
     status: job.status,
-    summary: job.summary,
+    summary: messages.summary,
     turnNumber: job.turnNumber,
     updatedAt: job.updatedAt,
   };
+}
+
+// Older runners also store the model's description before validation finishes.
+// Derive user-facing progress from the recorded job state on every read.
+function jobMessages(job: Job) {
+  switch (job.status) {
+    case "running":
+      return { assistantMessage: null, summary: "依頼を処理しています。" };
+    case "validating":
+      if (job.prUrl && job.summary === "プレビューを確認しています。") {
+        return {
+          assistantMessage: null,
+          summary:
+            "変更案のプレビューを確認しています。チェックが成功すると自動マージします。",
+        };
+      }
+      return {
+        assistantMessage: null,
+        summary:
+          "変更案を検証しています。この段階では公開サイトに反映されません。",
+      };
+    case "pr_created": {
+      const summary =
+        "確認用のPull Requestに変更案を用意しました。公開にはマージとデプロイが必要です。";
+      return {
+        assistantMessage: job.assistantMessage
+          ? summary + "\n\n変更案の内容\n" + job.assistantMessage
+          : summary,
+        summary,
+      };
+    }
+    default:
+      return { assistantMessage: job.assistantMessage, summary: job.summary };
+  }
 }
 
 function serializeConversation(jobs: Job[]) {

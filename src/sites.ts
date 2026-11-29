@@ -4,6 +4,7 @@ export type CommandSpec = {
 };
 
 export type SiteConfig = {
+  mergeAfterPagesPreview?: boolean;
   branch: string;
   canonicalUrl: string;
   cmsEditor?: { product: string; entry: string; configPath: string };
@@ -57,6 +58,7 @@ export const SITES = [
   {
     branch: "main",
     canonicalUrl: "https://cherry.acecore.net/",
+    mergeAfterPagesPreview: true,
     cmsEditor: {
       product: "Sveltia CMS",
       entry: "/admin/",
