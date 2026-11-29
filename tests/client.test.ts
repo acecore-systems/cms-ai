@@ -114,11 +114,12 @@ describe("image composer", () => {
       ).click();
       expect(ui.window.URL.revokeObjectURL).toHaveBeenCalledTimes(1);
       ui.attach();
-      (
-        ui.document.querySelector(
-          ".cms-ai-new-conversation",
-        ) as HTMLButtonElement
-      ).click();
+      const newConversation = ui.document.querySelector<HTMLButtonElement>(
+        ".cms-ai-new-conversation",
+      )!;
+      expect(ui.document.getElementById("cms-ai-history")?.hidden).toBe(true);
+      expect(newConversation.closest("[hidden]")).toBeNull();
+      newConversation.click();
       expect(
         ui.document.querySelectorAll(".cms-ai-attachments img"),
       ).toHaveLength(0);
