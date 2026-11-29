@@ -93,6 +93,7 @@ export async function runInference(
     job,
     currentContent,
     await buildConversationMessages(env, job, conversationJobs, imageBudget),
+    purpose === "cms" ? site.cmsEditorGuide : undefined,
   );
   if (seoProvider && purpose !== "seo") throw Error("seo_model_not_allowed");
   if (seoProvider?.maxCompletionTokens !== undefined) {
@@ -206,13 +207,16 @@ function buildInferenceRequest(
   job: Job,
   currentContent: MessageContent,
   history: Array<{ role: "assistant" | "user"; content: MessageContent }> = [],
+  cmsEditorGuide?: string,
 ) {
   return {
     max_completion_tokens: 12_000,
     store: false,
     messages: [
       {
-        content: buildSystemPrompt(site, job),
+        content: [buildSystemPrompt(site, job), cmsEditorGuide]
+          .filter(Boolean)
+          .join(" "),
         role: "system",
       },
       ...history,

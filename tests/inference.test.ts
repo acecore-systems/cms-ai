@@ -49,6 +49,36 @@ it.each([
 });
 
 describe("CMS inference", () => {
+  it("Cherryの管理画面を候補に含めずブログの投稿操作を案内できる", async () => {
+    const cherry = getSiteById("homepage-cherry")!;
+    const run = vi.fn().mockResolvedValue({
+      choices: [
+        {
+          message: {
+            content: JSON.stringify({
+              changes: [],
+              clarification: "「ブログ」で新規記事を作成できます。",
+              summary: "",
+            }),
+          },
+        },
+      ],
+    });
+    mockCmsResponse(run);
+    await runInference(
+      {} as AppEnv,
+      cherry,
+      job({ siteId: cherry.id, instruction: "ブログの投稿方法を教えて" }),
+      [{ path: "src/pages/index.astro", content: "<main/>" }],
+      [],
+    );
+    const system = run.mock.calls[0][0].messages[0];
+    expect(system.role).toBe("system");
+    expect(system.content).toContain("Sveltia CMS");
+    expect(system.content).toContain("「ブログ」で新規記事を作成");
+    expect(site.cmsEditorGuide).toBeUndefined();
+  });
+
   it.each([
     ["low", "low"],
     ["medium", "medium"],
