@@ -1,5 +1,6 @@
 import { readEditorConfig } from "./editor-config.mjs";
 import { rankSourcePaths } from "./source-ranking.mjs";
+import { mergeAfterPagesPreview } from "./merge-after-preview.mjs";
 import { execFile } from "node:child_process";
 import {
   cp,
@@ -52,6 +53,7 @@ const allowedExtensions = new Set([
   ".tsx",
 ]);
 let activeJob = null;
+let checkingMerge = false;
 
 if (!isUuid(jobId) || !runnerUrl || !runnerAudience || !repository) {
   throw new Error("CMS AI runnerの実行環境またはジョブIDが不正です。");
@@ -68,13 +70,46 @@ try {
 }
 
 async function main() {
-  const payload = await runnerRequest("/jobs/" + encodeURIComponent(jobId));
+  const mergeRequested = process.env.CMS_AI_MERGE_AFTER_PREVIEW === "true";
+  const payload = await runnerRequest(
+    "/jobs/" +
+      encodeURIComponent(jobId) +
+      (mergeRequested ? "?merge=pages" : ""),
+  );
   const job = payload?.job;
   const policy = validatePolicy(payload?.policy);
 
   validateJob(job, policy);
+  if (
+    policy.autoMergeEnabled &&
+    (!mergeRequested || !["editor", "admin"].includes(job.requestedRole))
+  ) {
+    throw new Error("このジョブでは自動マージできません。");
+  }
   activeJob = job;
 
+  if (
+    policy.autoMergeEnabled &&
+    job.prUrl &&
+    ["validating", "pr_created"].includes(job.status)
+  ) {
+    const pr = await readPullRequest(job.prUrl);
+    if (
+      pr.state === "MERGED" &&
+      pr.headRefName === job.branchName &&
+      pr.baseRefName === policy.baseBranch
+    ) {
+      const message =
+        "Pull Requestはマージ済みです。公開サイトへの反映はデプロイ後です。";
+      await updateStatus({
+        status: "merged",
+        prUrl: job.prUrl,
+        assistantMessage: message,
+        summary: message,
+      });
+      return;
+    }
+  }
   if (!["queued", "running", "validating"].includes(job.status)) {
     console.log("CMS AI job is already terminal:", job.status);
     return;
@@ -199,7 +234,7 @@ function validatePolicy(value) {
   };
 
   if (
-    policy.autoMergeEnabled !== false ||
+    typeof policy.autoMergeEnabled !== "boolean" ||
     !/^[A-Za-z0-9._/-]+$/.test(policy.baseBranch) ||
     !/^https:\/\//.test(policy.canonicalUrl) ||
     !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(policy.repository) ||
@@ -682,7 +717,9 @@ async function createPullRequest(
       (entry) => "- `" + entry.command + " " + entry.args.join(" ") + "`",
     ),
     "",
-    "自動マージは行いません。内容とCIを確認してからマージしてください。",
+    policy.autoMergeEnabled
+      ? "Cloudflare Pagesのプレビュー成功後に自動マージします。"
+      : "自動マージは行いません。内容とCIを確認してからマージしてください。",
   ].join("\n");
   const title = "CMS AI: " + trimOneLine(result.summary || "サイト修正", 80);
   const pulls = await listPullRequests(job.branchName);
@@ -725,6 +762,37 @@ async function createPullRequest(
     prUrl = findPullRequestUrl(output);
   }
 
+  if (policy.autoMergeEnabled) {
+    await updateStatus({
+      status: "validating",
+      prUrl,
+      changedPaths: latestChangedPaths,
+      assistantMessage: null,
+      summary: "プレビューを確認しています。",
+    });
+    checkingMerge = true;
+    const sha = (await runRequired("git", ["rev-parse", "HEAD"])).trim();
+    const outcome = await mergeAfterPagesPreview({
+      repository,
+      prUrl,
+      sha,
+      branch: job.branchName,
+      base: policy.baseBranch,
+      api: async (...args) =>
+        JSON.parse(await runRequired("gh", ["api", ...args])),
+    });
+    const message = outcome.merged
+      ? "変更をマージしました。公開サイトへの反映はデプロイ後です。"
+      : outcome.message;
+    await updateStatus({
+      status: outcome.merged ? "merged" : "pr_created",
+      prUrl,
+      assistantMessage: message,
+      summary: message,
+    });
+    return;
+  }
+
   await updateStatus({
     assistantMessage:
       result.summary || "Pull Requestを作成し、確認できる状態にしました。",
@@ -750,6 +818,7 @@ async function getBranchChangedPaths(policy) {
   const output = await runRequired("git", [
     "diff",
     "--name-only",
+    "--no-renames",
     `origin/${policy.baseBranch}...HEAD`,
   ]);
   return uniquePaths(output);
@@ -895,7 +964,7 @@ async function readPullRequest(url) {
     "--repo",
     repository,
     "--json",
-    "state,url",
+    "state,url,headRefName,baseRefName",
   ]);
   try {
     return JSON.parse(output);
@@ -929,6 +998,28 @@ async function updateStatus(body) {
 }
 
 async function reportFailure(message) {
+  // Leave a resumable PR if the final GitHub or Worker response was lost.
+  if (checkingMerge && activeJob?.status === "validating") {
+    const current = await runnerRequest(
+      "/jobs/" + encodeURIComponent(jobId),
+    ).catch(() => null);
+    if (current?.job?.status === "validating" && current.job.prUrl) {
+      const pr = await readPullRequest(current.job.prUrl).catch(() => null);
+      if (!pr) return;
+      const merged =
+        pr.state === "MERGED" && pr.headRefName === activeJob.branchName;
+      const summary = merged
+        ? "Pull Requestはマージ済みです。公開サイトへの反映はデプロイ後です。"
+        : "自動マージの確認を中断しました。Pull Requestを確認してください。";
+      await updateStatus({
+        status: merged ? "merged" : "pr_created",
+        prUrl: current.job.prUrl,
+        assistantMessage: summary,
+        summary,
+      });
+    }
+    return;
+  }
   if (
     !activeJob ||
     !["queued", "running", "validating"].includes(activeJob.status)

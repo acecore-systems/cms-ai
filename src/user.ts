@@ -239,6 +239,9 @@ function sessionResponse(request: Request, identity: SiteIdentity) {
 
   return json({
     capabilities: {
+      mergeAfterPreview:
+        identity.site.mergeAfterPagesPreview === true &&
+        canEdit(identity.membership.role),
       edit: canEdit(identity.membership.role),
       manage: identity.membership.role === "admin",
     },
@@ -281,6 +284,13 @@ function jobMessages(job: Job) {
     case "running":
       return { assistantMessage: null, summary: "依頼を処理しています。" };
     case "validating":
+      if (job.prUrl && job.summary === "プレビューを確認しています。") {
+        return {
+          assistantMessage: null,
+          summary:
+            "変更案のプレビューを確認しています。チェックが成功すると自動マージします。",
+        };
+      }
       return {
         assistantMessage: null,
         summary:
