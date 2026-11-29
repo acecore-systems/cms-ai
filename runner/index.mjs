@@ -1,3 +1,4 @@
+import { readEditorConfig } from "./editor-config.mjs";
 import { rankSourcePaths } from "./source-ranking.mjs";
 import { execFile } from "node:child_process";
 import {
@@ -84,6 +85,7 @@ async function main() {
     summary: "AIが会話と関連ソースを確認しています。",
   });
   const existingBranch = await prepareConversationBranch(job, policy);
+  const editorConfig = await readEditorConfig(workspace, policy);
   let validationFeedback = "";
 
   for (let attempt = 1; attempt <= 3; attempt += 1) {
@@ -91,6 +93,7 @@ async function main() {
     const inference = await runnerRequest("/inference", {
       body: {
         files: sourceFiles,
+        ...(editorConfig ? { editorConfig } : {}),
         jobId,
         ...(validationFeedback
           ? { validationFeedback: trimOutput(validationFeedback, 12_000) }
@@ -185,6 +188,7 @@ function validatePolicy(value) {
   const policy = {
     autoMergeEnabled: value.autoMergeEnabled,
     baseBranch: requiredPolicyText(value.baseBranch),
+    editorConfigPath: value.editorConfigPath,
     canonicalUrl: requiredPolicyText(value.canonicalUrl),
     packageDirectory: String(value.packageDirectory || "."),
     projectRoot: String(value.projectRoot || ""),
