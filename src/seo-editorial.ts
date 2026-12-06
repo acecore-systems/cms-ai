@@ -393,6 +393,12 @@ async function advance(env: AppEnv, runId: string) {
   )
     .bind(runId)
     .first<{ text_model: string }>();
+  const configuredModel = String(env.SEO_AI_MODEL);
+  const legacyModel =
+    configuredModel === "registry" &&
+    env.SEO_SEARCH_PROVIDER === "parallel-free"
+      ? MUSE_MODEL // Pre-registry v5 runs were admitted under this fixed contract.
+      : configuredModel;
   const candidates: Candidate[] = JSON.parse(run.candidates_json);
   while (run.candidate_index < candidates.length) {
     alive(run);
@@ -408,11 +414,11 @@ async function advance(env: AppEnv, runId: string) {
       run = (await runRow(env, runId))!;
       continue;
     }
-    if (!savedRoute && String(env.SEO_AI_MODEL) === SEO_DEEPSEEK)
+    if (!savedRoute && legacyModel === SEO_DEEPSEEK)
       throw Error("seo_deepseek_retired");
     if (
       !savedRoute &&
-      String(env.SEO_AI_MODEL) === MUSE_MODEL &&
+      legacyModel === MUSE_MODEL &&
       !["parallel-free", "luna-legacy"].includes(
         String(env.SEO_SEARCH_PROVIDER),
       )
@@ -446,7 +452,7 @@ async function advance(env: AppEnv, runId: string) {
           ]
         : []),
       ...(savedRoute ||
-      (String(env.SEO_AI_MODEL) === MUSE_MODEL &&
+      (legacyModel === MUSE_MODEL &&
         env.SEO_SEARCH_PROVIDER === "parallel-free")
         ? [
             env.CMS_AI_DB.prepare(
@@ -463,7 +469,7 @@ async function advance(env: AppEnv, runId: string) {
           ]
         : []),
       ...(!savedRoute &&
-      String(env.SEO_AI_MODEL) === MUSE_MODEL &&
+      legacyModel === MUSE_MODEL &&
       env.SEO_SEARCH_PROVIDER === "luna-legacy"
         ? [
             env.CMS_AI_DB.prepare(

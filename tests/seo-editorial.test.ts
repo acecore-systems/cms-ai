@@ -440,6 +440,7 @@ describe("SEO durable editorial boundary", () => {
     "wiki-pass",
     "muse-wiki-pass",
     "parallel-wiki-pass",
+    "parallel-registry-wiki-pass",
     "wiki-valid",
     "wiki-lost-callback",
     "wiki-missing-manifest",
@@ -463,7 +464,10 @@ describe("SEO durable editorial boundary", () => {
       files = files.slice(0, 1);
     }
     if (japaneseOnly && variant === "pass") variant = "wiki-pass";
-    const parallel = variant === "parallel-wiki-pass";
+    const parallel =
+      variant === "parallel-wiki-pass" ||
+      variant === "parallel-registry-wiki-pass";
+    const registry = variant === "parallel-registry-wiki-pass";
     const muse = variant === "muse-wiki-pass" || parallel;
     if (muse) {
       variant = "wiki-pass";
@@ -471,7 +475,7 @@ describe("SEO durable editorial boundary", () => {
       env.SEO_AI_MODEL = "muse-ember-1.0";
       if (parallel) {
         env.SEO_SEARCH_PROVIDER = "parallel-free";
-        env.SEO_AI_MODEL = "old-worker-variable";
+        env.SEO_AI_MODEL = registry ? "registry" : "old-worker-variable";
       }
       env.META_API_KEY_STORE = { get: async () => "fixture" };
       now = Date.parse("2026-11-03T01:00:00Z");

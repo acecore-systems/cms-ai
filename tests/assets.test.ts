@@ -55,7 +55,7 @@ describe("shared client and runner assets", () => {
     );
     expect(config).not.toContain('"CMS_AI_MODEL"');
     expect(config).toContain('"secret_name": "acecore-cms-meta-api-key"');
-    expect(config).toContain('"SEO_AI_MODEL": "muse-ember-1.0"');
+    expect(config).toContain('"SEO_AI_MODEL": "registry"');
     expect(config).toContain('"SEO_SEARCH_PROVIDER": "parallel-free"');
     expect(config).toMatch(/CMS_AI_IMAGES/);
   });
