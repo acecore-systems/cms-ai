@@ -1,3 +1,4 @@
+import { seoBatchMaximumBytes } from "./seo-batch-policy.ts";
 import { museCostBound } from "./seo-muse.ts";
 import { SEO_PLAN_OUTPUT_TOKENS } from "./seo-deepseek.ts";
 import { rejectRetiredSeoModel } from "./seo-model-retirement.ts";
@@ -50,13 +51,25 @@ export function trialStatements(
   budgetRunId: string,
   now: number,
   deadline: number,
+  batch = false,
 ) {
   return [
     ...(trial.ordinal === 1
       ? [
           env.CMS_AI_DB.prepare(
             "INSERT INTO seo_fallback_trials(root_run_id,version,created_at,deadline) VALUES(?,1,?,?)",
-          ).bind(trial.rootRunId, now, deadline),
+          ).bind(
+            trial.rootRunId,
+            now,
+            batch ? Math.min(deadline, now + 30 * 60_000) : deadline,
+          ),
+          ...(batch
+            ? [
+                env.CMS_AI_DB.prepare(
+                  "INSERT INTO seo_v6_trial_deadlines(root_run_id,deadline) VALUES(?,?)",
+                ).bind(trial.rootRunId, deadline),
+              ]
+            : []),
         ]
       : []),
     env.CMS_AI_DB.prepare(
@@ -78,6 +91,7 @@ export function fallbackMaximum(
   allocation: Parameters<typeof assertGenerationAllocation>[0],
   modelVersion = 1,
   generationOutput = 1,
+  batch = false,
 ) {
   rejectRetiredSeoModel(modelVersion);
   if (
@@ -90,6 +104,18 @@ export function fallbackMaximum(
   )
     throw Error("seo_generation_contract");
   assertGenerationAllocation(allocation, 2, 2);
+  if (batch)
+    return (
+      seoBatchMaximumBytes("plan") +
+      seoBatchMaximumBytes("discovery") +
+      seoBatchMaximumBytes("research") +
+      seoBatchMaximumBytes("review") +
+      allocation.reduce(
+        (total, input) =>
+          total + seoBatchMaximumBytes("generation", input.maxBytes),
+        0,
+      )
+    );
   let maximum =
     stageBudget(2, 2, 2).maximum -
     stageBudget(2).pool +
@@ -128,18 +154,24 @@ export async function fallbackPreflight(
   allocation: Parameters<typeof fallbackMaximum>[0] | undefined,
   modelVersion = 1,
   generationOutput = 1,
+  batch = false,
 ) {
   const group = await env.CMS_AI_DB.prepare(
     `SELECT t.deadline,
     (SELECT COALESCE(SUM(b.reserved_micros),0) FROM seo_budget_calls b JOIN seo_fallback_attempts x ON x.budget_run_id=b.run_id WHERE x.root_run_id=t.root_run_id) AS held
-    FROM seo_fallback_attempts a JOIN seo_fallback_trials t USING(root_run_id) WHERE a.run_id=?`,
+    FROM seo_fallback_attempts a JOIN seo_effective_fallback_trials t USING(root_run_id) WHERE a.run_id=?`,
   )
     .bind(runId)
     .first<{ deadline: number; held: number }>();
   if (!group) return null;
   if (!allocation || group.deadline <= Date.now())
     throw Error("seo_fallback_preflight");
-  const maximum = fallbackMaximum(allocation, modelVersion, generationOutput);
+  const maximum = fallbackMaximum(
+    allocation,
+    modelVersion,
+    generationOutput,
+    batch,
+  );
   return { maximum, held: group.held, fits: maximum + group.held <= 1250000 };
 }
 export async function fallbackTotals(env: AppEnv, rootRunId: string) {
@@ -149,7 +181,7 @@ export async function fallbackTotals(env: AppEnv, rootRunId: string) {
     (SELECT COUNT(*) FROM seo_fallback_attempts WHERE root_run_id=t.root_run_id) AS attempt_count,
     (SELECT COALESCE(SUM(b.reserved_micros),0) FROM seo_budget_calls b JOIN seo_fallback_attempts a ON a.budget_run_id=b.run_id WHERE a.root_run_id=t.root_run_id) AS held,
     (SELECT COALESCE(SUM(reserved_micros),0) FROM seo_budget_calls WHERE month_jst=?) AS month_held
-    FROM seo_fallback_trials t WHERE t.root_run_id=?`,
+    FROM seo_effective_fallback_trials t WHERE t.root_run_id=?`,
   )
     .bind(jstMonth(Date.now()), rootRunId)
     .first<{

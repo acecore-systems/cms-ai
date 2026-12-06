@@ -13,6 +13,19 @@ inputs:
   runner-audience:
     description: SEO GitHub Actions OIDC audience
     default: https://cms-ai.acecore.net/seo-runner
+outputs:
+  status:
+    description: 保存済みジョブの実行結果。Batch待ちはpending。
+    value: ${{ steps.editorial.outputs.status }}
+  phase:
+    description: Batch待ちまたは公開処理再確認の段階
+    value: ${{ steps.editorial.outputs.phase }}
+  next-poll-after:
+    description: 次に再確認できる時刻（Unixミリ秒）
+    value: ${{ steps.editorial.outputs.next-poll-after }}
+  pr-url:
+    description: 作成済みDraft PRのURL
+    value: ${{ steps.editorial.outputs.pr-url }}
 runs:
   using: composite
   steps:
@@ -20,6 +33,7 @@ runs:
       shell: bash
       run: npm ci --prefix "$GITHUB_ACTION_PATH/.." --omit=dev --ignore-scripts --no-audit --no-fund
     - name: SEO Draft PRジョブを実行
+      id: editorial
       shell: bash
       env:
         SEO_RUN_ID: ${{ inputs.run-id }}
