@@ -82,6 +82,38 @@ function mockCmsResponse(run: (request: any) => unknown) {
 }
 
 it.each([
+  ["acecore-net", "Japanese blog articles"],
+  ["acecore-systems", "Japanese Insights articles"],
+  ["aceserver-portal", "Japanese Stories"],
+  ["homepage-hatt", null],
+] as const)(
+  "scopes automatic translation instructions for CMS edits on %s",
+  async (id, scope) => {
+    const target = getSiteById(id)!;
+    const fetcher = mockCmsResponse((request) => {
+      const system = request.input[0];
+      expect(system.role).toBe("system");
+      if (scope) {
+        expect(system.content).toContain(scope);
+        expect(system.content).toContain("only the Japanese source change");
+        expect(system.content).toContain("only the requested locales");
+      } else {
+        expect(system.content).not.toContain("automatically translates");
+      }
+      return { response: { changes: [], clarification: "", summary: "確認" } };
+    });
+    await runInference(
+      cmsEnv,
+      target,
+      job({ siteId: id }),
+      [{ path: "src/pages/index.astro", content: "<main/>" }],
+      [],
+    );
+    expect(fetcher).toHaveBeenCalledOnce();
+  },
+);
+
+it.each([
   { provider: "meta" },
   { profile: "text.fast" },
   { execution_mode: "batch" },

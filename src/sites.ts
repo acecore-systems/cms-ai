@@ -5,6 +5,7 @@ export type CommandSpec = {
 
 export type SiteConfig = {
   mergeAfterPagesPreview?: boolean;
+  automatedTranslationScope?: string;
   branch: string;
   canonicalUrl: string;
   cmsEditor?: { product: string; entry: string; configPath: string };
@@ -93,6 +94,8 @@ export const SITES = [
       "acecore-net.pages.dev",
       "*.acecore-net.pages.dev",
     ],
+    automatedTranslationScope:
+      "Japanese blog articles and the registered Japanese JSON sources under src/i18n/source/ja/",
     id: "acecore-net",
     packageDirectory: ".",
     projectRoot: "",
@@ -112,6 +115,8 @@ export const SITES = [
       "acecore-systems.pages.dev",
       "*.acecore-systems.pages.dev",
     ],
+    automatedTranslationScope:
+      "Japanese Insights articles, existing translatable copy in registered site data, and the Japanese copy in src/i18n/ui.ts and src/i18n/contact-form.ts",
     id: "acecore-systems",
     packageDirectory: ".",
     projectRoot: "",
@@ -131,6 +136,8 @@ export const SITES = [
       "aceserver-portal.pages.dev",
       "*.aceserver-portal.pages.dev",
     ],
+    automatedTranslationScope:
+      "Japanese Stories, page JSON content, and site settings, navigation, and announcements",
     id: "aceserver-portal",
     packageDirectory: ".",
     projectRoot: "",
