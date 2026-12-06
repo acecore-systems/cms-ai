@@ -1,6 +1,10 @@
 name: Acecore CMS AI runner
 description: CMS AIの会話ジョブを検証し、確認用Pull Requestへ反映します。
 inputs:
+  prepare-portal-translations:
+    description: 日本語原稿の自動翻訳引き継ぎを検証対象に含める
+    required: false
+    default: "false"
   merge-after-preview:
     description: 許可されたサイトでPagesプレビュー成功後にマージする
     required: false
@@ -22,6 +26,7 @@ runs:
     - name: CMS AI jobを実行
       shell: bash
       env:
+        CMS_AI_PREPARE_TRANSLATIONS: ${{ inputs.prepare-portal-translations }}
         CMS_AI_JOB_ID: ${{ inputs.job-id }}
         CMS_AI_MERGE_AFTER_PREVIEW: ${{ inputs.merge-after-preview }}
         CMS_AI_RUNNER_AUDIENCE: ${{ inputs.runner-audience }}
