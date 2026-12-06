@@ -1,5 +1,5 @@
 import { describeEditorConfig } from "./editor-config.ts";
-import { getCmsModel } from "./cms-model.ts";
+import { readRegistrySolSelection } from "./cms-model.ts";
 import type { SeoMuseEffort } from "./seo-muse-effort.ts";
 import { SEO_LONG_TEXT_MS } from "./seo-time-bounds.ts";
 import { RETIRED_HAIKU_MODEL } from "./seo-model-retirement.ts";
@@ -115,8 +115,9 @@ export async function runInference(
       throw Error("seo_model_not_allowed");
     request.max_completion_tokens = seoProvider.maxCompletionTokens;
   }
-  const model =
-    purpose === "seo" ? (seoProvider?.model ?? "gpt-6-luna") : getCmsModel();
+  const cmsRoute =
+    purpose === "cms" ? readRegistrySolSelection("cms.editor") : undefined;
+  const model = cmsRoute?.model ?? seoProvider?.model ?? "gpt-6-luna";
   if (
     purpose === "seo" &&
     model === "gpt-6-luna" &&
@@ -129,24 +130,24 @@ export async function runInference(
   try {
     if (purpose === "cms" && beforeRequest)
       throw Error("seo_model_not_allowed");
-    response =
-      purpose === "cms"
-        ? await runMeta(env, request, requestDeadline, model)
-        : await runTextModel(
-            env,
-            model,
-            request,
-            beforeRequest,
-            requestDeadline,
-            purpose === "seo" && !!seoProvider,
-            seoProvider?.onResponse,
-            seoProvider?.reasoningEffort,
-          );
+    response = cmsRoute
+      ? await callSolResponses(env, buildSolResponsesPayload(cmsRoute, request))
+      : await runTextModel(
+          env,
+          model,
+          request,
+          beforeRequest,
+          requestDeadline,
+          purpose === "seo" && !!seoProvider,
+          seoProvider?.onResponse,
+          seoProvider?.reasoningEffort,
+        );
   } catch (error) {
     if (error instanceof HttpError) throw error;
     if (
       purpose === "cms" ||
       model === "gpt-6-luna" ||
+      cmsRoute !== undefined ||
       model === DEEPSEEK_MODEL ||
       model === RETIRED_HAIKU_MODEL ||
       model === MUSE_MODEL ||
@@ -179,7 +180,12 @@ export async function runInference(
 
   let parsed: InferenceResult;
   try {
-    parsed = parseInferenceResponse(site, response);
+    parsed = parseInferenceResponse(
+      site,
+      cmsRoute
+        ? { response: readSolResponseText(response, cmsRoute.model) }
+        : response,
+    );
   } catch (error) {
     if (error instanceof InferenceResponseError) {
       console.warn(
@@ -660,6 +666,163 @@ function openAiPayload(
         }
       : {}),
   };
+}
+
+// The CMS route uses the stateless OpenAI Responses format.
+function buildSolResponsesPayload(
+  route: ReturnType<typeof readRegistrySolSelection>,
+  request: Record<string, unknown>,
+) {
+  const responseFormat = request.response_format;
+  if (
+    !Array.isArray(request.messages) ||
+    !Number.isSafeInteger(request.max_completion_tokens) ||
+    !isRecord(responseFormat) ||
+    !isRecord(responseFormat.json_schema)
+  )
+    throw Error("sol_request_invalid");
+  const input = request.messages.map((message) => {
+    if (
+      !isRecord(message) ||
+      !["system", "assistant", "user"].includes(String(message.role))
+    )
+      throw Error("sol_request_invalid");
+    if (typeof message.content === "string")
+      return { role: message.role, content: message.content };
+    if (message.role !== "user" || !Array.isArray(message.content))
+      throw Error("sol_request_invalid");
+    return {
+      role: message.role,
+      content: message.content.map((item) => {
+        if (item?.type === "text" && typeof item.text === "string")
+          return { type: "input_text", text: item.text };
+        if (
+          item?.type === "image_url" &&
+          typeof item.image_url?.url === "string"
+        )
+          return {
+            type: "input_image",
+            image_url: item.image_url.url,
+            detail: "auto",
+          };
+        throw Error("sol_request_invalid");
+      }),
+    };
+  });
+  return {
+    model: route.model,
+    input,
+    max_output_tokens: request.max_completion_tokens,
+    reasoning: { effort: route.effort },
+    store: false,
+    background: false,
+    truncation: "disabled",
+    text: {
+      format: {
+        type: "json_schema",
+        name: "cms_ai_changes",
+        strict: true,
+        schema: responseFormat.json_schema,
+      },
+    },
+  };
+}
+
+async function callSolResponses(
+  env: AppEnv,
+  payload: ReturnType<typeof buildSolResponsesPayload>,
+): Promise<unknown> {
+  let apiKey: string;
+  try {
+    apiKey = (await env.OPENAI_API_KEY_STORE?.get())?.trim() || "";
+  } catch {
+    throw new HttpError(503, "OpenAI APIの設定がありません。");
+  }
+  if (!apiKey) throw new HttpError(503, "OpenAI APIの設定がありません。");
+  const response = await fetch("https://api.openai.com/v1/responses", {
+    method: "POST",
+    redirect: "manual",
+    headers: {
+      Authorization: "Bearer " + apiKey,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(120_000),
+  });
+  if (!response.ok) throw await providerFailure(response);
+  const text = await response.text();
+  if (text.length > 2_000_000) throw Error("openai_response_too_large");
+  return JSON.parse(text);
+}
+
+function readSolResponseText(value: unknown, expectedModel: string): string {
+  const invalid = () =>
+    new InferenceResponseError(
+      "envelope",
+      "missing_content",
+      502,
+      "AIの応答形式を確認できません。",
+    );
+  const unfinished = (reason: string) =>
+    new InferenceResponseError(
+      "completion",
+      reason,
+      502,
+      reason === "length"
+        ? "AIの応答が出力上限に達したため、変更案を受け取りませんでした。"
+        : "AIの応答が完了しなかったため、変更案を受け取りませんでした。",
+    );
+  if (
+    !isRecord(value) ||
+    typeof value.model !== "string" ||
+    (value.model !== expectedModel &&
+      !(
+        value.model.startsWith(expectedModel + "-") &&
+        /^\d{4}-\d{2}-\d{2}$/u.test(value.model.slice(expectedModel.length + 1))
+      ))
+  )
+    throw invalid();
+  if (value.status !== "completed") {
+    const reason = isRecord(value.incomplete_details)
+      ? value.incomplete_details.reason
+      : undefined;
+    throw unfinished(
+      reason === "max_output_tokens"
+        ? "length"
+        : reason === "content_filter"
+          ? "content_filter"
+          : "unknown_finish_reason",
+    );
+  }
+  if (!Array.isArray(value.output)) throw invalid();
+  if (
+    value.output.some(
+      (item) =>
+        !isRecord(item) ||
+        !["message", "reasoning"].includes(String(item.type)),
+    )
+  )
+    throw unfinished("tool_calls");
+  const messages = value.output.filter((item) => item.type === "message");
+  if (
+    messages.length !== 1 ||
+    messages[0].role !== "assistant" ||
+    messages[0].status !== "completed" ||
+    !Array.isArray(messages[0].content)
+  )
+    throw invalid();
+  const content = messages[0].content;
+  if (
+    content.some((item: unknown) => isRecord(item) && item.type === "refusal")
+  )
+    throw unfinished("refusal");
+  if (
+    content.length !== 1 ||
+    content[0]?.type !== "output_text" ||
+    typeof content[0]?.text !== "string"
+  )
+    throw invalid();
+  return content[0].text;
 }
 
 export async function runTextModel(

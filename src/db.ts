@@ -1,3 +1,4 @@
+import { readRegistrySolSelection } from "./cms-model.ts";
 import type { AppEnv } from "./env.ts";
 import { HttpError } from "./http.ts";
 import {
@@ -205,12 +206,12 @@ export async function createJob(
     attachments?: ImageAttachment[];
     conversationId?: string;
     instruction: string;
-    reasoningEffort: ReasoningEffort;
     requestedBy: string;
     requestedRole: Role;
     siteId: string;
   },
 ) {
+  const { effort } = readRegistrySolSelection("cms.editor");
   const id = input.id || crypto.randomUUID();
   assertId(id);
   const conversationId = input.conversationId || id;
@@ -247,8 +248,8 @@ export async function createJob(
         "INSERT INTO cms_ai_jobs",
         "(id, site_id, conversation_id, turn_number, requested_by, requested_role,",
         "instruction, reasoning_effort, status, branch_name, changed_paths_json,",
-        "pr_url, created_at, updated_at, attachments_json, muse_reasoning_effort)",
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "pr_url, created_at, updated_at, attachments_json)",
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       ].join(" "),
     )
       .bind(
@@ -259,11 +260,7 @@ export async function createJob(
         input.requestedBy,
         input.requestedRole,
         input.instruction,
-        input.reasoningEffort === "minimal"
-          ? "low"
-          : input.reasoningEffort === "xhigh"
-            ? "high"
-            : input.reasoningEffort,
+        effort,
         "queued",
         branchName,
         "[]",
@@ -271,9 +268,6 @@ export async function createJob(
         now,
         now,
         JSON.stringify(input.attachments || []),
-        input.reasoningEffort === "minimal" || input.reasoningEffort === "xhigh"
-          ? input.reasoningEffort
-          : null,
       )
       .run();
   } catch (error) {
@@ -302,7 +296,7 @@ export async function createJob(
     id,
     instruction: input.instruction,
     prUrl: existingPrUrl,
-    reasoningEffort: input.reasoningEffort,
+    reasoningEffort: effort,
     requestedBy: input.requestedBy,
     requestedRole: input.requestedRole,
     siteId: input.siteId,

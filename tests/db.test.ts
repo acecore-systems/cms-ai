@@ -17,13 +17,14 @@ describe("conversation job storage", () => {
     const result = await createJob({ CMS_AI_DB: db } as unknown as AppEnv, {
       conversationId,
       instruction: "もう少し短くして",
-      reasoningEffort: "high",
       requestedBy: "editor@example.com",
       requestedRole: "editor",
       siteId: "homepage-hatt",
     });
 
     expect(result.turnNumber).toBe(2);
+    expect(result.reasoningEffort).toBe("low");
+    expect(inserted[7]).toBe("low");
     expect(result.branchName).toBe("ai/cms-" + conversationId);
     expect(result.prUrl).toBe(prUrl);
     expect(inserted[11]).toBe(prUrl);
@@ -35,7 +36,6 @@ describe("conversation job storage", () => {
       createJob({ CMS_AI_DB: db } as unknown as AppEnv, {
         conversationId,
         instruction: "追加入力",
-        reasoningEffort: "medium",
         requestedBy: "other@example.com",
         requestedRole: "editor",
         siteId: "homepage-hatt",

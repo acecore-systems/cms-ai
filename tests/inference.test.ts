@@ -1,7 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import selection from "../config/ai-models.generated.json";
-import { runMeta } from "../src/meta.ts";
 import type { AppEnv } from "../src/env.ts";
 import {
   parseInferenceResponse,
@@ -14,39 +13,141 @@ import { getSiteById } from "../src/sites.ts";
 const site = getSiteById("homepage-hatt")!;
 const cmsModel = selection.features["cms.editor"].api_model_id;
 
-vi.mock("../src/meta.ts", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../src/meta.ts")>()),
-  runMeta: vi.fn(),
-}));
+const cmsEnv = {
+  OPENAI_API_KEY_STORE: { get: async () => "fixture-key" },
+  META_API_KEY_STORE: {
+    get: async () => {
+      throw Error("unexpected Meta call");
+    },
+  },
+} as AppEnv;
 
+afterEach(() => vi.unstubAllGlobals());
+
+// Keep the existing proposal fixtures readable and send the real provider shape.
 function mockCmsResponse(run: (request: any) => unknown) {
-  vi.mocked(runMeta).mockImplementation(async (_env, request) => run(request));
+  const fetcher = vi.fn(async (url: string, options: RequestInit) => {
+    expect(url).toBe("https://api.openai.com/v1/responses");
+    expect(options.redirect).toBe("manual");
+    expect(options.headers).toMatchObject({
+      Authorization: "Bearer fixture-key",
+    });
+    const fixture: any = await run(JSON.parse(String(options.body)));
+    const choice = fixture.choices?.[0];
+    const content = choice?.message?.content ?? fixture.response;
+    const parts = choice?.message?.refusal
+      ? [{ type: "refusal", refusal: choice.message.refusal }]
+      : typeof content === "string" || content
+        ? [
+            {
+              type: "output_text",
+              text:
+                typeof content === "string" ? content : JSON.stringify(content),
+            },
+          ]
+        : [];
+    const stop =
+      !choice ||
+      !Object.hasOwn(choice, "finish_reason") ||
+      choice.finish_reason === "stop";
+    const tool = ["tool_calls", "function_call"].includes(
+      choice?.finish_reason,
+    );
+    return Response.json({
+      model: fixture.model ?? cmsModel,
+      status: stop || tool ? "completed" : "incomplete",
+      incomplete_details:
+        stop || tool
+          ? null
+          : {
+              reason:
+                choice.finish_reason === "length"
+                  ? "max_output_tokens"
+                  : choice.finish_reason,
+            },
+      output: tool
+        ? [{ type: "function_call" }]
+        : [
+            {
+              type: "message",
+              role: "assistant",
+              status: "completed",
+              content: parts,
+            },
+          ],
+    });
+  });
+  vi.stubGlobal("fetch", fetcher);
+  return fetcher;
 }
 
 it.each([
-  { provider: "openai" },
+  { provider: "meta" },
   { profile: "text.fast" },
   { execution_mode: "batch" },
   { api_model_id: "" },
+  { reasoning_effort: "high" },
 ])("fails closed for an incompatible CMS selection %j", async (override) => {
   const original = selection.features["cms.editor"];
   selection.features["cms.editor"] = { ...original, ...override };
-  vi.mocked(runMeta).mockClear();
+  const fetcher = vi.fn();
+  vi.stubGlobal("fetch", fetcher);
   try {
     await expect(
       runInference(
-        {} as AppEnv,
+        cmsEnv,
         site,
         job(),
         [{ path: "src/pages/index.astro", content: "<main/>" }],
         [],
       ),
     ).rejects.toMatchObject({ status: 503 });
-    expect(runMeta).not.toHaveBeenCalled();
+    expect(fetcher).not.toHaveBeenCalled();
   } finally {
     selection.features["cms.editor"] = original;
   }
 });
+
+it.each([
+  ["fixture-editorial-model", true],
+  ["fixture-editorial-model-2026-12-01", true],
+  ["fixture-editorial-model-2026-12-01-other", false],
+  ["unrelated-model-2026-12-01", false],
+] as const)(
+  "checks the CMS response model against the selected route: %s",
+  async (returnedModel, allowed) => {
+    const original = selection.features["cms.editor"];
+    selection.features["cms.editor"] = {
+      ...original,
+      api_model_id: "fixture-editorial-model",
+    };
+    const fetcher = mockCmsResponse((request) => {
+      expect(request.model).toBe("fixture-editorial-model");
+      expect(request.reasoning).toEqual({ effort: "low" });
+      expect(request.tools).toBeUndefined();
+      expect(request.store).toBe(false);
+      return {
+        model: returnedModel,
+        response: { changes: [], summary: "確認", clarification: "" },
+      };
+    });
+    try {
+      const promise = runInference(
+        cmsEnv,
+        site,
+        job(),
+        [{ path: "src/pages/index.astro", content: "<main/>" }],
+        [],
+      );
+      if (allowed)
+        await expect(promise).resolves.toMatchObject({ summary: "確認" });
+      else await expect(promise).rejects.toMatchObject({ status: 502 });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    } finally {
+      selection.features["cms.editor"] = original;
+    }
+  },
+);
 
 describe("CMS inference", () => {
   it.each([
@@ -82,7 +183,7 @@ describe("CMS inference", () => {
         ],
       });
       await runInference(
-        {} as AppEnv,
+        cmsEnv,
         cherry,
         job({ siteId: cherry.id, instruction: "管理画面から記事を作るには？" }),
         Array.from({ length: 80 }, (_, i) => ({
@@ -98,7 +199,7 @@ describe("CMS inference", () => {
           },
         },
       );
-      const messages = run.mock.calls[0][0].messages;
+      const messages = run.mock.calls[0][0].input;
       expect(messages.at(-1).content).toContain(
         JSON.stringify({
           label: collection,
@@ -114,9 +215,9 @@ describe("CMS inference", () => {
 
   it.each([
     ["low", "low"],
-    ["medium", "medium"],
-    ["high", "high"],
-    ["max", "max"],
+    ["medium", "low"],
+    ["high", "low"],
+    ["max", "low"],
   ] as const)(
     "CMSの編集へ%sを%sとして送りschema付き応答を検証する",
     async (effort, mappedEffort) => {
@@ -138,7 +239,7 @@ describe("CMS inference", () => {
           },
         ],
       });
-      const getKey = vi.fn();
+      const getKey = vi.fn(async () => "fixture-key");
       mockCmsResponse(run);
       const result = await runInference(
         {
@@ -153,22 +254,24 @@ describe("CMS inference", () => {
       );
       expect(run).toHaveBeenCalledTimes(1);
       const [input] = run.mock.calls[0];
-      const model = vi.mocked(runMeta).mock.lastCall?.[3];
-      expect(model).toBe(cmsModel);
+      expect(input.model).toBe(cmsModel);
       expect(input).toMatchObject({
-        max_completion_tokens: 12_000,
-        reasoning_effort: mappedEffort,
+        max_output_tokens: 12_000,
+        reasoning: { effort: mappedEffort },
         store: false,
-        response_format: {
-          type: "json_schema",
-          json_schema: { required: ["summary", "clarification", "changes"] },
+        text: {
+          format: {
+            type: "json_schema",
+            strict: true,
+            schema: { required: ["summary", "clarification", "changes"] },
+          },
         },
       });
-      expect(input.messages.at(-1).content).toContain(
+      expect(input.input.at(-1).content).toContain(
         "見出しはmain内だけを修正してください。",
       );
       expect(result.changes).toEqual([change]);
-      expect(getKey).not.toHaveBeenCalled();
+      expect(getKey).toHaveBeenCalledTimes(1);
     },
   );
 
@@ -191,7 +294,7 @@ describe("CMS inference", () => {
     mockCmsResponse(run);
     await expect(
       runInference(
-        {} as AppEnv,
+        cmsEnv,
         site,
         job(),
         [{ content: "<main/>\n", path: "src/pages/index.astro" }],
@@ -263,6 +366,52 @@ describe("CMS inference", () => {
       vi.unstubAllGlobals();
     }
   });
+  it("CMSはOpenAIの認証不備時にMetaを呼ばない", async () => {
+    const fetcher = vi.fn();
+    const getMeta = vi.fn();
+    vi.stubGlobal("fetch", fetcher);
+    await expect(
+      runInference(
+        {
+          ...cmsEnv,
+          OPENAI_API_KEY_STORE: { get: async () => " " },
+          META_API_KEY_STORE: { get: getMeta },
+        },
+        site,
+        job(),
+        [{ path: "src/pages/index.astro", content: "<main/>" }],
+        [],
+      ),
+    ).rejects.toMatchObject({ status: 503 });
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(getMeta).not.toHaveBeenCalled();
+  });
+
+  it("CMSはリダイレクトを追跡せずプロバイダーへ1回だけ送る", async () => {
+    const fetcher = vi.fn(
+      async () =>
+        new Response(null, {
+          status: 307,
+          headers: { Location: "https://redirect.invalid/" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetcher);
+    await expect(
+      runInference(
+        cmsEnv,
+        site,
+        job(),
+        [{ path: "src/pages/index.astro", content: "<main/>" }],
+        [],
+      ),
+    ).rejects.toMatchObject({ status: 502, providerStatus: 307 });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetcher).toHaveBeenCalledWith(
+      "https://api.openai.com/v1/responses",
+      expect.objectContaining({ redirect: "manual" }),
+    );
+  });
+
   it("現在と過去の画像を元のuser turnに付けて渡す", async () => {
     const bytes = new Uint8Array([1, 2, 3]);
     const attachment = {
@@ -283,6 +432,7 @@ describe("CMS inference", () => {
       .fn()
       .mockResolvedValue({ size: 3, arrayBuffer: async () => bytes.buffer });
     const env = {
+      ...cmsEnv,
       CMS_AI_IMAGES: { get },
     } as unknown as AppEnv;
     const previous = job({
@@ -300,17 +450,17 @@ describe("CMS inference", () => {
       [previous, current],
     );
     const input = run.mock.calls[0][0];
-    expect(vi.mocked(runMeta).mock.lastCall?.[3]).toBe(cmsModel);
-    expect(input.reasoning_effort).toBe("medium");
-    expect(input.response_format.json_schema.required).toEqual([
+    expect(input.model).toBe(cmsModel);
+    expect(input.reasoning.effort).toBe("low");
+    expect(input.text.format.schema.required).toEqual([
       "summary",
       "clarification",
       "changes",
     ]);
-    expect(input.messages[1].content[1].image_url.url).toBe(
+    expect(input.input[1].content[1].image_url).toBe(
       "data:image/png;base64,AQID",
     );
-    expect(input.messages[3].content[1].image_url.url).toBe(
+    expect(input.input[3].content[1].image_url).toBe(
       "data:image/png;base64,AQID",
     );
     expect(get.mock.calls.map((call) => call[0])).toEqual([
@@ -326,7 +476,7 @@ describe("CMS inference", () => {
       mockCmsResponse(run);
       await expect(
         runInference(
-          {} as AppEnv,
+          cmsEnv,
           site,
           job(),
           [{ path: "src/pages/index.astro", content: "<main/>" }],
@@ -360,25 +510,23 @@ describe("CMS inference", () => {
     }
   });
   it("CMSでeffortと会話履歴を渡す", async () => {
-    const calls: Array<{ input: any; model: string; options: any }> = [];
-    vi.mocked(runMeta).mockImplementation(
-      async (_env, input, options, model) => {
-        calls.push({ input, model: model!, options });
-        return {
-          response: {
-            changes: [
-              {
-                content: "<main>after</main>\n",
-                path: "src/pages/index.astro",
-                reason: "依頼された文言を更新します。",
-              },
-            ],
-            clarification: "",
-            summary: "トップページを更新しました。",
-          },
-        };
-      },
-    );
+    const calls: any[] = [];
+    mockCmsResponse(async (input) => {
+      calls.push(input);
+      return {
+        response: {
+          changes: [
+            {
+              content: "<main>after</main>\n",
+              path: "src/pages/index.astro",
+              reason: "依頼された文言を更新します。",
+            },
+          ],
+          clarification: "",
+          summary: "トップページを更新しました。",
+        },
+      };
+    });
     const previous = job({
       assistantMessage: "現在の見出しを確認しました。",
       instruction: "見出しを確認して",
@@ -391,7 +539,7 @@ describe("CMS inference", () => {
       turnNumber: 2,
     });
     const result = await runInference(
-      {} as AppEnv,
+      cmsEnv,
       site,
       current,
       [{ content: "<main>before</main>\n", path: "src/pages/index.astro" }],
@@ -400,12 +548,14 @@ describe("CMS inference", () => {
 
     expect(calls).toHaveLength(1);
     expect(calls[0].model).toBe(cmsModel);
-    expect(calls[0].options).toBe(undefined);
-    expect(calls[0].input.reasoning_effort).toBe("high");
-    expect(calls[0].input.response_format.type).toBe("json_schema");
-    expect(calls[0].input.messages.map((message: any) => message.role)).toEqual(
-      ["system", "user", "assistant", "user"],
-    );
+    expect(calls[0].reasoning.effort).toBe("low");
+    expect(calls[0].text.format.type).toBe("json_schema");
+    expect(calls[0].input.map((message: any) => message.role)).toEqual([
+      "system",
+      "user",
+      "assistant",
+      "user",
+    ]);
     expect(result.changes[0].path).toBe("src/pages/index.astro");
   });
 
@@ -424,7 +574,7 @@ describe("CMS inference", () => {
       },
     }));
     const result = await runInference(
-      {} as AppEnv,
+      cmsEnv,
       site,
       job({ requestedRole: "chat" }),
       [{ content: "<main>before</main>", path: "src/pages/index.astro" }],
@@ -531,7 +681,7 @@ describe("inference response validation", () => {
     try {
       await expect(
         runInference(
-          {} as AppEnv,
+          cmsEnv,
           site,
           job({ instruction: "private-instruction" }),
           [{ path: change.path, content: "private-source" }],
@@ -559,7 +709,7 @@ describe("inference response validation", () => {
     ["length", "length"],
     ["content_filter", "content_filter"],
     ["tool_calls", "tool_calls"],
-    ["function_call", "function_call"],
+    ["function_call", "tool_calls"],
     [null, "unknown_finish_reason"],
     ["private-finish-reason", "unknown_finish_reason"],
   ])(

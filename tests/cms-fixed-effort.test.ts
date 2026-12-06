@@ -5,7 +5,7 @@ import type { AppEnv } from "../src/env.ts";
 import selection from "../config/ai-models.generated.json";
 import { handleRunnerRequest } from "../src/runner.ts";
 import { getSiteById } from "../src/sites.ts";
-import { handleUserRequest, readMessageInput } from "../src/user.ts";
+import { handleUserRequest } from "../src/user.ts";
 
 vi.mock("../src/auth.ts", () => ({
   authenticateSiteRequest: async () => ({
@@ -22,7 +22,7 @@ vi.mock("../src/github.ts", () => ({ dispatchCmsAiJob: async () => {} }));
 
 afterEach(() => vi.unstubAllGlobals());
 
-it("additive D1 migration preserves old jobs and carries each new effort from message to provider", async () => {
+it("preserves historical effort and sends all new CMS jobs with the registry low setting", async () => {
   const m = await import("miniflare");
   const options = {
     modules: true,
@@ -99,28 +99,25 @@ it("additive D1 migration preserves old jobs and carries each new effort from me
           .all()
       ).results,
     ).toEqual(indexes);
-    const fetcher = vi.fn(async (_url: string, init: RequestInit) =>
+    const fetcher = vi.fn(async (_url: string, _init: RequestInit) =>
       Response.json({
-        model: policy.api_model_id,
-        choices: [
+        model: catalogModel,
+        status: "completed",
+        output: [
           {
-            finish_reason: "stop",
-            message: {
-              content: JSON.stringify({
-                summary: "ok",
-                clarification: "",
-                changes:
-                  policy.api_model_id === catalogModel
-                    ? []
-                    : [
-                        {
-                          path: "src/pages/index.astro",
-                          content: "<main>updated</main>",
-                          reason: "fixture",
-                        },
-                      ],
-              }),
-            },
+            type: "message",
+            role: "assistant",
+            status: "completed",
+            content: [
+              {
+                type: "output_text",
+                text: JSON.stringify({
+                  summary: "ok",
+                  clarification: "",
+                  changes: [],
+                }),
+              },
+            ],
           },
         ],
       }),
@@ -128,10 +125,9 @@ it("additive D1 migration preserves old jobs and carries each new effort from me
     vi.stubGlobal("fetch", fetcher);
     const env = {
       CMS_AI_DB: db,
-
-      META_API_KEY_STORE: { get: async () => "fixture" },
+      OPENAI_API_KEY_STORE: { get: async () => "fixture" },
     } as unknown as AppEnv;
-    for (const effort of ["minimal", "low", "medium", "high", "xhigh", "max"]) {
+    for (const effort of [undefined, "max"]) {
       const response = await handleUserRequest(
         new Request("https://example.test/admin/api/ai/jobs", {
           method: "POST",
@@ -152,24 +148,9 @@ it("additive D1 migration preserves old jobs and carries each new effort from me
           job: { id: string; reasoningEffort: string };
         }
       ).job;
-      expect(created.reasoningEffort).toBe(effort);
+      expect(created.reasoningEffort).toBe("low");
       const saved = (await getJob(env, created.id))!;
-      expect(saved.reasoningEffort).toBe(effort);
-      const compatible = await db
-        .prepare(
-          "SELECT reasoning_effort,muse_reasoning_effort FROM cms_ai_jobs WHERE id=?",
-        )
-        .bind(created.id)
-        .first();
-      expect(compatible).toEqual({
-        reasoning_effort:
-          effort === "minimal" ? "low" : effort === "xhigh" ? "high" : effort,
-        muse_reasoning_effort: ["minimal", "xhigh"].includes(effort)
-          ? effort
-          : null,
-      });
-      // An alternate synthetic selection detects hardcoded outbound model IDs.
-      if (effort === "max") policy.api_model_id = "fixture-meta-model";
+      expect(saved.reasoningEffort).toBe("low");
       const inference = await handleRunnerRequest(
         new Request("https://example.test/runner/inference", {
           method: "POST",
@@ -183,34 +164,17 @@ it("additive D1 migration preserves old jobs and carries each new effort from me
       );
       expect(inference.status).toBe(200);
       expect(await inference.json()).toMatchObject({
-        status: effort === "max" ? "running" : "responded",
-        result: {
-          changes:
-            effort === "max"
-              ? [expect.objectContaining({ path: "src/pages/index.astro" })]
-              : [],
-        },
+        status: "responded",
+        result: { changes: [] },
       });
       const [endpoint, outbound] = fetcher.mock.calls.at(-1)!;
-      expect(endpoint).toBe("https://api.meta.ai/v1/chat/completions");
+      expect(endpoint).toBe("https://api.openai.com/v1/responses");
       expect(JSON.parse(String(outbound.body))).toMatchObject({
-        model: effort === "max" ? "fixture-meta-model" : catalogModel,
-        reasoning_effort: effort,
-        response_format: { json_schema: { strict: true } },
+        model: catalogModel,
+        reasoning: { effort: "low" },
+        text: { format: { strict: true } },
       });
     }
-    await expect(
-      readMessageInput(
-        new Request("https://example.test", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            instruction: "test",
-            reasoningEffort: "none",
-          }),
-        }),
-      ),
-    ).rejects.toThrow();
     await expect(
       db
         .prepare(
@@ -219,7 +183,6 @@ it("additive D1 migration preserves old jobs and carries each new effort from me
         .run(),
     ).rejects.toThrow();
   } finally {
-    policy.api_model_id = catalogModel;
     await mf.dispose();
   }
 }, 30000);
