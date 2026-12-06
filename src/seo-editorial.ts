@@ -450,6 +450,7 @@ export async function startEditorial(
 async function advance(env: AppEnv, runId: string) {
   let run = await runRow(env, runId);
   if (!run) throw new Error("run");
+  if (run.job_id || run.status !== "pending") return;
   const savedRoute = await env.CMS_AI_DB.prepare(
     "SELECT text_model FROM seo_v5_registry_routes WHERE run_id=?",
   )
@@ -495,14 +496,14 @@ async function advance(env: AppEnv, runId: string) {
     const jobId = crypto.randomUUID();
     const transaction = await env.CMS_AI_DB.batch([
       env.CMS_AI_DB.prepare(
-        "INSERT INTO seo_review_scope_contracts(job_id,version) VALUES(?,2)",
-      ).bind(jobId),
+        "INSERT INTO seo_review_scope_contracts(job_id,version) SELECT ?,2 WHERE EXISTS(SELECT 1 FROM seo_editorial_runs WHERE run_id=? AND job_id IS NULL AND status='pending' AND candidate_index=?)",
+      ).bind(jobId, runId, run.candidate_index),
       env.CMS_AI_DB.prepare(
         "INSERT INTO seo_editorial_scope_contracts(job_id,version) SELECT ?,2 WHERE EXISTS(SELECT 1 FROM seo_editorial_runs WHERE run_id=? AND job_id IS NULL AND status='pending' AND candidate_index=?)",
       ).bind(jobId, runId, run.candidate_index),
       env.CMS_AI_DB.prepare(
-        "INSERT INTO seo_review_effort_contracts(job_id,version) VALUES(?,2)",
-      ).bind(jobId),
+        "INSERT INTO seo_review_effort_contracts(job_id,version) SELECT ?,2 WHERE EXISTS(SELECT 1 FROM seo_editorial_runs WHERE run_id=? AND job_id IS NULL AND status='pending' AND candidate_index=?)",
+      ).bind(jobId, runId, run.candidate_index),
       ...(researchEnabled(env, runId)
         ? [
             env.CMS_AI_DB.prepare(
@@ -768,6 +769,20 @@ export async function editorialStatus(env: AppEnv, input: unknown) {
   try {
     let run = await runRow(env, (input as { runId: string }).runId);
     if (!run) return { status: "unresolved" as const };
+    // Only a run without a job can resume admission safely. Once a job is
+    // committed, a GitHub dispatch may already have happened.
+    if (
+      run.status === "pending" &&
+      !run.job_id &&
+      Date.now() < run.deadline &&
+      seoBatchCapability(env).enabled &&
+      (await env.CMS_AI_DB.prepare("SELECT 1 FROM seo_v6_runs WHERE run_id=?")
+        .bind(run.run_id)
+        .first())
+    ) {
+      await advance(env, run.run_id);
+      run = (await runRow(env, run.run_id))!;
+    }
     const job = run.job_id ? await jobRow(env, run.job_id) : null;
     const retiredJob = job?.model_version === 3;
     const batch = job?.batch ? await batchProgress(env, job) : {};
@@ -828,7 +843,7 @@ async function batchProgress(env: AppEnv, job: EditorialJob) {
     batch: true as const,
     jobId: job.id,
     githubRunId: job.github_run_id,
-    nextPollAfter: poll?.next_poll_after ?? Date.now(),
+    nextPollAfter: poll?.next_poll_after ?? 0,
   };
 }
 

@@ -353,6 +353,64 @@ async function claimed() {
   return jobId;
 }
 
+it("recovers v6 admission after the run commits and schedules an unrecorded poll immediately", async () => {
+  japaneseOnly = true;
+  env.SEO_RESEARCH_ENABLED = "true";
+  env.SEO_SEARCH_PROVIDER = "parallel-free";
+  env.SEO_AI_MODEL = "registry";
+  env.OPENAI_API_KEY_STORE = { get: async () => "fixture-batch-key" };
+  const deadline = now + 14 * 86_400_000;
+  const underlying = env.CMS_AI_DB.batch.bind(env.CMS_AI_DB);
+  // Stop after run admission commits but before the first job can be assigned.
+  const interrupted = vi
+    .spyOn(env.CMS_AI_DB, "batch")
+    .mockImplementationOnce(underlying)
+    .mockRejectedValueOnce(new Error("fixture: worker stopped"));
+  await expect(
+    startEditorial(
+      env,
+      {
+        runId,
+        deadline,
+        candidates: [candidate],
+        executionMode: "provider_batch",
+      },
+      { version: 1, rootRunId: runId, ordinal: 1, previousReceiptSha256: null },
+    ),
+  ).resolves.toEqual({ status: "unresolved" });
+  interrupted.mockRestore();
+  expect(await runRow(env, runId)).toMatchObject({
+    status: "pending",
+    job_id: null,
+  });
+  expect(mocks.dispatch).not.toHaveBeenCalled();
+
+  const restored = await Promise.all([
+    editorialStatus(env, { runId }),
+    editorialStatus(env, { runId }),
+  ]);
+  const jobId = (await runRow(env, runId))!.job_id!;
+  expect(restored).toEqual([
+    {
+      status: "pending",
+      batch: true,
+      jobId,
+      githubRunId: null,
+      nextPollAfter: 0,
+    },
+    {
+      status: "pending",
+      batch: true,
+      jobId,
+      githubRunId: null,
+      nextPollAfter: 0,
+    },
+  ]);
+  expect(mocks.dispatch).toHaveBeenCalledTimes(1);
+  await editorialStatus(env, { runId });
+  expect(mocks.dispatch).toHaveBeenCalledTimes(1);
+});
+
 it("resumes the same weekly runner through all five Sol Batch stages and creates one Japanese Draft", async () => {
   now = Date.parse("2026-11-02T00:00:00Z");
   clock.mockImplementation(() => now);
