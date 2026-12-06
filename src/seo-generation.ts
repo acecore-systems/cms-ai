@@ -1,3 +1,9 @@
+import { executeSeoBatch, SeoBatchPending } from "./seo-batch.ts";
+import {
+  loadSeoBatchPolicy,
+  seoBatchPayload,
+  putSeoBatchEvidence,
+} from "./seo-batch-policy.ts";
 import { loadSeoV5TextModel } from "./seo-model-policy.ts";
 import { loadSeoMuseEffort } from "./seo-muse-effort.ts";
 import { MUSE_MODEL } from "./meta.ts";
@@ -7,6 +13,7 @@ import { stageBudget, assertStageInput } from "./seo-stage-budget.ts";
 import type { AppEnv } from "./env.ts";
 import {
   runInference,
+  parseInferenceResponse,
   validateSourceFiles,
   buildTextInferencePayload,
   type SourceFile,
@@ -40,6 +47,7 @@ export async function generateSeo(
     jobId: string;
     version: 2 | 3 | 4 | 5;
     generationVersion?: 1 | 2;
+    batch?: boolean;
   },
 ) {
   const modelVersion = modelProfile?.version;
@@ -99,7 +107,8 @@ export async function generateSeo(
       deadline !== undefined &&
       (!Number.isSafeInteger(deadline) ||
         (deadline as number) <= Date.now() ||
-        (deadline as number) > Date.now() + 30 * 60_000)
+        (deadline as number) >
+          Date.now() + (modelProfile?.batch ? 14 * 86_400_000 : 30 * 60_000))
     )
       throw new Error("deadline");
     const { runId, siteId, articlePath, instruction } = value;
@@ -142,6 +151,58 @@ export async function generateSeo(
       runId,
       callId,
     );
+    if (modelProfile?.batch) {
+      if (modelVersion !== 5 || typeof deadline !== "number")
+        throw Error("seo_batch_contract");
+      const route = await loadSeoBatchPolicy(env, modelProfile.jobId);
+      if (!route) throw Error("seo_batch_contract");
+      const request = buildSeoGenerationRequest(
+        site,
+        articlePath,
+        paths,
+        instruction,
+        files,
+      );
+      const payload = seoBatchPayload(route, request, "generation");
+      if (cap === undefined) assertStageInput("generation", payload, version);
+      else if (
+        new TextEncoder().encode(JSON.stringify(payload)).length > Number(cap)
+      )
+        throw Error("seo_stage_input_budget");
+      stage = "batch_generation";
+      const raw = await executeSeoBatch(env, {
+        runId,
+        jobId: modelProfile.jobId,
+        callId,
+        phase: "generation",
+        articleKey: site.id + ":" + articlePath,
+        deadline,
+        payload,
+        budgetVersion: version,
+      });
+      // The transport validated a single completed message against the requested schema.
+      const text = raw.output.find(
+        (item: { type: string }) => item.type === "message",
+      ).content[0].text;
+      const result = parseInferenceResponse(site, { response: text });
+      if (!result.changes.every((change) => paths.includes(change.path)))
+        throw Error("unexpected_path");
+      await putSeoBatchEvidence(
+        env,
+        "seo-provider-responses/" + callId + ".json",
+        JSON.stringify(raw),
+      );
+      await putSeoBatchEvidence(
+        env,
+        "seo-proposals/" + callId + ".json",
+        JSON.stringify(result),
+      );
+      return {
+        status: "proposal_created" as const,
+        result,
+        dispatchExecuted: false,
+      };
+    }
     const profiledModel =
       modelProfile?.version === 5
         ? await loadSeoV5TextModel(env, modelProfile.jobId)
@@ -243,6 +304,7 @@ export async function generateSeo(
       dispatchExecuted: false,
     };
   } catch (error) {
+    if (error instanceof SeoBatchPending) throw error;
     const diagnostic = {
       stage,
       ...(error instanceof ProviderFailure

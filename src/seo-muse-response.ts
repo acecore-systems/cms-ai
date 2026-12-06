@@ -1,3 +1,10 @@
+import { executeSeoBatch } from "./seo-batch.ts";
+import {
+  loadSeoBatchPolicy,
+  putSeoBatchEvidence,
+  seoBatchPayload,
+} from "./seo-batch-policy.ts";
+import { assertStrictSchema } from "./seo-deepseek.ts";
 import { loadSeoV5TextModel } from "./seo-model-policy.ts";
 import { loadSeoMuseEffort } from "./seo-muse-effort.ts";
 import type { AppEnv } from "./env.ts";
@@ -24,11 +31,57 @@ export async function seoMuseTextResponse(
     request: Record<string, unknown>;
     phase: "plan" | "review" | "discovery" | "research";
     modelVersion?: 4 | 5;
+    batch?: boolean;
     budgetVersion?: number;
     recovery?: number;
     reviewOutput?: number;
   },
 ) {
+  if (args.batch) {
+    const route = await loadSeoBatchPolicy(env, args.jobId);
+    if (args.modelVersion !== 5 || !route) throw Error("seo_batch_policy");
+    const payload = seoBatchPayload(route, args.request, args.phase);
+    assertStageInput(
+      args.phase === "discovery" ? "research" : args.phase,
+      payload,
+      args.budgetVersion,
+      args.recovery,
+      args.reviewOutput,
+    );
+    const raw = (await executeSeoBatch(env, {
+      ...args,
+      payload,
+      budgetVersion: args.budgetVersion ?? 1,
+    })) as {
+      id: string;
+      status: string;
+      output: {
+        type: string;
+        role?: string;
+        status?: string;
+        content?: { type: string; text?: string }[];
+      }[];
+    };
+    const messages = raw.output?.filter((item) => item.type === "message");
+    const text = messages?.[0]?.content?.[0]?.text;
+    if (
+      raw.status !== "completed" ||
+      messages?.length !== 1 ||
+      messages[0].role !== "assistant" ||
+      messages[0].status !== "completed" ||
+      messages[0].content?.length !== 1 ||
+      messages[0].content[0]?.type !== "output_text" ||
+      typeof text !== "string"
+    )
+      throw Error("seo_batch_text");
+    assertStrictSchema(JSON.parse(text), textSchema(args.request, true));
+    await putSeoBatchEvidence(
+      env,
+      "seo-responses/" + args.callId + ".json",
+      JSON.stringify(raw),
+    );
+    return raw;
+  }
   const budget = new SeoBudget(env.CMS_AI_DB);
   let reserved = false;
   try {

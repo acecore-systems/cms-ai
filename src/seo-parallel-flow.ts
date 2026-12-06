@@ -1,3 +1,8 @@
+import {
+  loadSeoBatchPolicy,
+  putSeoBatchEvidence,
+  seoBatchPayload,
+} from "./seo-batch-policy.ts";
 import { loadSeoV5TextModel } from "./seo-model-policy.ts";
 import type { AppEnv } from "./env.ts";
 import type { CheckContext } from "./seo-checks.ts";
@@ -171,28 +176,47 @@ export async function parallelResearch(
     "discovery",
     { sourceSha256: context.sourceSha256, plan, scope, version: 5 },
     async (callId) => {
-      const search = await parallelSearch(
-        plan.queries,
-        callId,
-        context.deadline,
-      );
-      if (search.value?.result?.structuredContent?.session_id !== callId)
-        throw Error("seo_parallel_shape");
-      await put(env, prefix + "parallel-request.json", search.request);
-      await put(env, prefix + "parallel-search.json", search.raw);
-      await env.CMS_AI_DB.prepare(
-        "INSERT INTO seo_v5_parallel_searches(job_id,call_id,request_sha256,response_sha256) VALUES(?,?,?,?)",
-      )
-        .bind(
-          context.jobId,
-          callId,
-          await sha256(search.request),
-          await sha256(search.raw),
+      const savedSearch = context.batch
+        ? await env.CMS_AI_DB.prepare(
+            "SELECT request_sha256,response_sha256 FROM seo_v5_parallel_searches WHERE job_id=? AND call_id=?",
+          )
+            .bind(context.jobId, callId)
+            .first<{ request_sha256: string; response_sha256: string }>()
+        : null;
+      let raw: string;
+      if (savedSearch) {
+        const request = await getText(env, prefix + "parallel-request.json");
+        raw = await getText(env, prefix + "parallel-search.json");
+        if (
+          (await sha256(request)) !== savedSearch.request_sha256 ||
+          (await sha256(raw)) !== savedSearch.response_sha256
         )
-        .run();
+          throw Error("seo_check_evidence");
+      } else {
+        const search = await parallelSearch(
+          plan.queries,
+          callId,
+          context.deadline,
+        );
+        if (search.value?.result?.structuredContent?.session_id !== callId)
+          throw Error("seo_parallel_shape");
+        raw = search.raw;
+        await put(env, prefix + "parallel-request.json", search.request);
+        await put(env, prefix + "parallel-search.json", raw);
+        await env.CMS_AI_DB.prepare(
+          "INSERT INTO seo_v5_parallel_searches(job_id,call_id,request_sha256,response_sha256) VALUES(?,?,?,?)",
+        )
+          .bind(
+            context.jobId,
+            callId,
+            await sha256(search.request),
+            await sha256(raw),
+          )
+          .run();
+      }
       const candidates = selectionInput(
         parallelCandidates(
-          search.value,
+          JSON.parse(raw),
           source.content,
           scope,
           context.referencePolicy ?? 1,
@@ -225,7 +249,7 @@ export async function parallelResearch(
       return {
         version: 1,
         callId,
-        searchSha256: await sha256(search.raw),
+        searchSha256: await sha256(raw),
         selectedUrl: selected.url,
         title: selected.title,
         modelResponseId: result.id,
@@ -253,20 +277,45 @@ export async function parallelResearch(
       };
       let body: Uint8Array | undefined;
       let retrievedAt = 0;
-      const recovery = await recoverSources(
-        discovery,
-        source.content,
-        context.deadline,
-        fetch,
-        async (url, bytes) => {
-          if (url !== selection.selectedUrl || body)
-            throw Error("seo_check_evidence");
-          await put(env, prefix + "parallel-body.bin", bytes);
-          body = bytes;
-          retrievedAt = Date.now();
-        },
-        false,
-      );
+      let recovery: Awaited<ReturnType<typeof recoverSources>>;
+      const retrievalKey = prefix + "batch-retrieval.json";
+      const savedRetrieval =
+        context.batch && (await env.CMS_AI_IMAGES.get(retrievalKey));
+      if (savedRetrieval) {
+        const receipt = await savedRetrieval.json<{
+          recovery: typeof recovery;
+          retrievedAt: number;
+          callId: string;
+        }>();
+        if (receipt.callId !== callId) throw Error("seo_check_evidence");
+        recovery = receipt.recovery;
+        retrievedAt = receipt.retrievedAt;
+        const object = await env.CMS_AI_IMAGES.get(
+          prefix + "parallel-body.bin",
+        );
+        if (object) body = new Uint8Array(await object.arrayBuffer());
+      } else {
+        recovery = await recoverSources(
+          discovery,
+          source.content,
+          context.deadline,
+          fetch,
+          async (url, bytes) => {
+            if (url !== selection.selectedUrl || body)
+              throw Error("seo_check_evidence");
+            await put(env, prefix + "parallel-body.bin", bytes);
+            body = bytes;
+            retrievedAt = Date.now();
+          },
+          false,
+        );
+        if (context.batch)
+          await putSeoBatchEvidence(
+            env,
+            retrievalKey,
+            JSON.stringify({ recovery, retrievedAt, callId }),
+          );
+      }
       const visit = recovery.chains[0]?.visits[0];
       if (
         !body ||
@@ -274,7 +323,14 @@ export async function parallelResearch(
         recovery.chains[0].visits.length !== 1 ||
         visit?.status !== 200 ||
         visit.url !== selection.selectedUrl ||
-        !visit.bodySha256
+        !visit.bodySha256 ||
+        (context.batch &&
+          Array.from(
+            new Uint8Array(
+              await crypto.subtle.digest("SHA-256", Uint8Array.from(body)),
+            ),
+            (byte) => byte.toString(16).padStart(2, "0"),
+          ).join("") !== visit.bodySha256)
       )
         throw Error("seo_research_insufficient");
       const suppliedText = parallelVisibleText(body).slice(0, 2000);
@@ -319,12 +375,25 @@ export async function parallelResearch(
         suppliedText,
         modelResponseSha256: await sha256(modelResponse),
       });
-      await put(env, prefix + "parallel-proof.json", proof);
-      await env.CMS_AI_DB.prepare(
-        "INSERT INTO seo_v5_research_proofs(job_id,call_id,proof_sha256) VALUES(?,?,?)",
-      )
-        .bind(context.jobId, callId, await sha256(proof))
-        .run();
+      if (context.batch)
+        await putSeoBatchEvidence(env, prefix + "parallel-proof.json", proof);
+      else await put(env, prefix + "parallel-proof.json", proof);
+      const proofHash = await sha256(proof);
+      const savedProof = context.batch
+        ? await env.CMS_AI_DB.prepare(
+            "SELECT proof_sha256 FROM seo_v5_research_proofs WHERE job_id=? AND call_id=?",
+          )
+            .bind(context.jobId, callId)
+            .first<{ proof_sha256: string }>()
+        : null;
+      if (savedProof && savedProof.proof_sha256 !== proofHash)
+        throw Error("seo_check_evidence");
+      if (!savedProof)
+        await env.CMS_AI_DB.prepare(
+          "INSERT INTO seo_v5_research_proofs(job_id,call_id,proof_sha256) VALUES(?,?,?)",
+        )
+          .bind(context.jobId, callId, proofHash)
+          .run();
       return projectEvidence(context, evidence);
     },
   );
@@ -334,6 +403,7 @@ export async function parallelResearch(
 function contextArgs(context: CheckContext, callId: string) {
   return {
     jobId: context.jobId,
+    batch: context.batch,
     runId: context.budgetRunId,
     callId,
     articleKey: context.budgetArticleKey,
@@ -458,7 +528,11 @@ export async function verifyParallelResearch(
     visit.bodySha256 !== proof.evidence?.source?.bodySha256
   )
     throw Error("seo_check_evidence");
-  const model = await loadSeoV5TextModel(env, context.jobId);
+  const route = context.batch
+    ? await loadSeoBatchPolicy(env, context.jobId)
+    : null;
+  if (context.batch && !route) throw Error("seo_batch_policy");
+  const model = route?.model ?? (await loadSeoV5TextModel(env, context.jobId));
   for (const [phase, callId] of [
     ["discovery", savedSelection.callId],
     ["research", row.call_id],
@@ -484,16 +558,22 @@ export async function verifyParallelResearch(
           );
     const expectedHash = await sha256(
       JSON.stringify(
-        musePayload(
-          expectedRequest,
-          true,
-          await loadSeoMuseEffort(
-            env,
-            context.jobId,
-            phase as "discovery" | "research",
-          ),
-          model,
-        ),
+        route
+          ? seoBatchPayload(
+              route,
+              expectedRequest,
+              phase as "discovery" | "research",
+            )
+          : musePayload(
+              expectedRequest,
+              true,
+              await loadSeoMuseEffort(
+                env,
+                context.jobId,
+                phase as "discovery" | "research",
+              ),
+              model,
+            ),
       ),
     );
     if (

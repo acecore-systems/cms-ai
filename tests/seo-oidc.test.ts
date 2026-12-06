@@ -75,6 +75,24 @@ describe("SEO OIDC separation", () => {
       authenticateRunner(await request(), env),
     ).rejects.toMatchObject({ status: 401 });
   });
+  it("allows a safe rerun attempt only for the bound-job authorization check", async () => {
+    await expect(
+      authenticateRunner(await request({ run_attempt: "2" }), env, true, true),
+    ).resolves.toMatchObject({
+      runId: "123",
+      runAttempt: 2,
+      workflowSha: "a".repeat(40),
+    });
+    for (const value of ["0", "-1", "1.2", "9007199254740993", "", null])
+      await expect(
+        authenticateRunner(
+          await request({ run_attempt: value }),
+          env,
+          true,
+          true,
+        ),
+      ).rejects.toMatchObject({ status: 403 });
+  });
   it("rejects another repository/ref/event, reruns and missing source/run claims", async () => {
     for (const overrides of [
       { repository: "evil/other" },

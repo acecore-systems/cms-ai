@@ -10,6 +10,8 @@ import { seoConnectionContract } from "./seo-contract.ts";
 import { generationReadiness } from "./seo-generation.ts";
 import {
   startEditorial,
+  resumeEditorialAttempt,
+  seoBatchCapability,
   startReviewContinuation,
   fallbackReport,
   editorialStatus,
@@ -94,6 +96,7 @@ export class SeoEditorial extends WorkerEntrypoint<AppEnv> {
     runId: string;
     deadline: number;
     candidates: unknown[];
+    executionMode?: "provider_batch";
   }) {
     if (this.env.SEO_SEARCH_PROVIDER !== "parallel-free")
       return {
@@ -108,12 +111,24 @@ export class SeoEditorial extends WorkerEntrypoint<AppEnv> {
       runId,
       deadline,
       candidates,
+      executionMode,
     } = input;
     return startEditorial(
       this.env,
-      { runId, deadline, candidates },
+      {
+        runId,
+        deadline,
+        candidates,
+        ...(executionMode !== undefined ? { executionMode } : {}),
+      },
       { version, rootRunId, ordinal, previousReceiptSha256 },
     );
+  }
+  async batchCapability() {
+    return seoBatchCapability(this.env);
+  }
+  async resumeAttempt(input: { runId: string }) {
+    return resumeEditorialAttempt(this.env, input);
   }
   async trialReport(input: { runId: string }) {
     return fallbackReport(this.env, input);

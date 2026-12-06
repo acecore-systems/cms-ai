@@ -17,12 +17,14 @@ export type RunnerIdentity = {
   runId: string | null;
   site: SiteConfig;
   workflowSha?: string;
+  runAttempt?: number;
 };
 
 export async function authenticateRunner(
   request: Request,
   env: AppEnv,
   seo = false,
+  permitBoundSeoRerun = false,
 ): Promise<RunnerIdentity> {
   const authorization = request.headers.get("Authorization") || "";
   const token = authorization.replace(/^Bearer\s+/i, "");
@@ -65,12 +67,16 @@ export async function authenticateRunner(
 
   const expectedWorkflowRef = `${site.repository}/${seo ? SEO_WORKFLOW_PATH : site.workflowPath}@refs/heads/${site.branch}`;
 
+  const attempt = String(payload.run_attempt);
+  const runAttempt = Number(attempt);
   if (
     payload.event_name !== "workflow_dispatch" ||
     payload.ref !== `refs/heads/${site.branch}` ||
     payload.workflow_ref !== expectedWorkflowRef ||
     (seo &&
-      (String(payload.run_attempt) !== "1" ||
+      (!/^[1-9][0-9]*$/.test(attempt) ||
+        !Number.isSafeInteger(runAttempt) ||
+        (!permitBoundSeoRerun && runAttempt !== 1) ||
         !/^\d+$/.test(String(payload.run_id)) ||
         !/^[a-f0-9]{40}$/.test(String(payload.workflow_sha))))
   ) {
@@ -86,7 +92,7 @@ export async function authenticateRunner(
           ? String(payload.run_id)
           : null,
     site,
-    ...(seo ? { workflowSha: String(payload.workflow_sha) } : {}),
+    ...(seo ? { workflowSha: String(payload.workflow_sha), runAttempt } : {}),
   };
 }
 

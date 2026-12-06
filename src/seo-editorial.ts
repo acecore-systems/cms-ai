@@ -1,4 +1,15 @@
 import { selectSeoEditorialModel } from "./seo-model-policy.ts";
+import { SeoBatchPending } from "./seo-batch.ts";
+import {
+  batchCanResume,
+  findSubmittedBatch,
+  SeoBatchTerminal,
+} from "./seo-batch-provider.ts";
+import {
+  loadSeoBatchPolicy,
+  putSeoBatchEvidence,
+  readSeoBatchSelection,
+} from "./seo-batch-policy.ts";
 import { MUSE_MODEL } from "./meta.ts";
 import { reviewScopeVersion } from "./seo-review-scope.ts";
 import {
@@ -44,7 +55,7 @@ import {
   rejectionRow,
 } from "./seo-rejection.ts";
 import type { AppEnv } from "./env.ts";
-import { dispatchSeoEditorialJob } from "./github.ts";
+import { dispatchSeoEditorialJob, rerunSeoEditorialJob } from "./github.ts";
 import {
   sha256,
   jstMonth,
@@ -93,6 +104,7 @@ type EditorialJob = {
   source_recovery: 1 | 2;
   model_version: 1 | 2 | 3 | 4 | 5;
   generation_output: 1 | 2;
+  batch: 0 | 1;
   effort_policy: 0 | 1;
   plan_instructions: 1 | 2;
   research_focus: 1 | 2;
@@ -144,7 +156,7 @@ export const runRow = (env: AppEnv, runId: string) =>
     .first<Run>();
 export const jobRow = (env: AppEnv, jobId: string) =>
   env.CMS_AI_DB.prepare(
-    "SELECT j.*,COALESCE(e.version,1) AS editorial_scope,COALESCE(v5.version,mu.version,h.version,m.version,1) AS model_version,COALESCE(p.version,1) AS plan_instructions,COALESCE(ve.generation_version,vg.version,mg.version,g.version,1) AS generation_output,COALESCE(ve.version,0) AS effort_policy,COALESCE(s.version,1) AS source_recovery,COALESCE(f.version,1) AS research_focus,COALESCE(rf.version,1) AS retrieval_fallback FROM seo_editorial_jobs j LEFT JOIN seo_editorial_scope_contracts e ON e.job_id=j.id LEFT JOIN seo_job_models m ON m.job_id=j.id LEFT JOIN seo_haiku_job_models h ON h.job_id=j.id LEFT JOIN seo_muse_job_models mu ON mu.job_id=j.id LEFT JOIN seo_v5_job_models v5 ON v5.job_id=j.id LEFT JOIN seo_plan_contracts p ON p.job_id=j.id LEFT JOIN seo_generation_contracts g ON g.job_id=j.id LEFT JOIN seo_muse_generation_contracts mg ON mg.job_id=j.id LEFT JOIN seo_v5_generation_contracts vg ON vg.job_id=j.id LEFT JOIN seo_v5_effort_contracts ve ON ve.job_id=j.id LEFT JOIN seo_source_recovery_contracts s ON s.job_id=j.id LEFT JOIN seo_research_focus_contracts f ON f.job_id=j.id LEFT JOIN seo_retrieval_fallback_contracts rf ON rf.job_id=j.id WHERE j.id=?",
+    "SELECT j.*,CASE WHEN b.job_id IS NULL THEN 0 ELSE 1 END AS batch,COALESCE(e.version,1) AS editorial_scope,COALESCE(v5.version,mu.version,h.version,m.version,1) AS model_version,COALESCE(p.version,1) AS plan_instructions,CASE WHEN b.job_id IS NULL THEN COALESCE(ve.generation_version,vg.version,mg.version,g.version,1) ELSE 2 END AS generation_output,COALESCE(ve.version,0) AS effort_policy,COALESCE(s.version,1) AS source_recovery,COALESCE(f.version,1) AS research_focus,COALESCE(rf.version,1) AS retrieval_fallback FROM seo_editorial_jobs j LEFT JOIN seo_v6_jobs b ON b.job_id=j.id LEFT JOIN seo_editorial_scope_contracts e ON e.job_id=j.id LEFT JOIN seo_job_models m ON m.job_id=j.id LEFT JOIN seo_haiku_job_models h ON h.job_id=j.id LEFT JOIN seo_muse_job_models mu ON mu.job_id=j.id LEFT JOIN seo_v5_job_models v5 ON v5.job_id=j.id LEFT JOIN seo_plan_contracts p ON p.job_id=j.id LEFT JOIN seo_generation_contracts g ON g.job_id=j.id LEFT JOIN seo_muse_generation_contracts mg ON mg.job_id=j.id LEFT JOIN seo_v5_generation_contracts vg ON vg.job_id=j.id LEFT JOIN seo_v5_effort_contracts ve ON ve.job_id=j.id LEFT JOIN seo_source_recovery_contracts s ON s.job_id=j.id LEFT JOIN seo_research_focus_contracts f ON f.job_id=j.id LEFT JOIN seo_retrieval_fallback_contracts rf ON rf.job_id=j.id WHERE j.id=?",
   )
     .bind(jobId)
     .first<EditorialJob>();
@@ -228,6 +240,20 @@ const enabled = (env: AppEnv) =>
   String(env.SEO_EDITORIAL_ENABLED) === "true" &&
   String(env.SEO_GENERATION_ENABLED) === "true" &&
   !!env.SEO_COORDINATOR;
+export function seoBatchCapability(env: AppEnv) {
+  let ready = false;
+  try {
+    readSeoBatchSelection();
+    ready =
+      enabled(env) &&
+      String(env.SEO_RESEARCH_ENABLED) === "true" &&
+      env.SEO_SEARCH_PROVIDER === "parallel-free" &&
+      !!env.OPENAI_API_KEY_STORE;
+  } catch {
+    // A missing or invalid distribution keeps the new admission path disabled.
+  }
+  return { executionMode: "provider_batch" as const, enabled: ready };
+}
 function researchEnabled(env: AppEnv, runId: string) {
   return (
     String(env.SEO_RESEARCH_ENABLED) === "true" ||
@@ -253,8 +279,13 @@ export async function startEditorial(
     if (!input || typeof input !== "object" || Array.isArray(input))
       throw new Error("input");
     const value = input as Record<string, unknown>;
+    const batch = value.executionMode === "provider_batch";
     if (
-      Object.keys(value).sort().join() !== "candidates,deadline,runId" ||
+      Object.keys(value).sort().join() !==
+        (batch
+          ? "candidates,deadline,executionMode,runId"
+          : "candidates,deadline,runId") ||
+      (batch && (!trialInput || !seoBatchCapability(env).enabled)) ||
       typeof value.runId !== "string" ||
       !runPattern.test(value.runId) ||
       !Number.isSafeInteger(value.deadline) ||
@@ -301,7 +332,13 @@ export async function startEditorial(
     )
       throw Error("seo_fallback_input");
     const deadline = value.deadline as number;
-    const inputHash = await sha256(JSON.stringify({ deadline, candidates }));
+    const inputHash = await sha256(
+      JSON.stringify({
+        deadline,
+        candidates,
+        ...(batch ? { executionMode: value.executionMode } : {}),
+      }),
+    );
     const existing = await runRow(env, value.runId);
     if (existing) {
       if (trial) {
@@ -344,9 +381,13 @@ export async function startEditorial(
         reason: "seo_haiku_retired" as const,
       };
     const now = Date.now();
-    if (deadline <= now || deadline > now + 30 * 60_000)
+    if (
+      deadline <= now ||
+      deadline > now + (batch ? 14 * 24 * 60 : 30) * 60_000
+    )
       return { status: "stopped" as const };
-    const route = parallel ? selectSeoEditorialModel() : null;
+    const route = parallel && !batch ? selectSeoEditorialModel() : null;
+    const batchRoute = batch ? readSeoBatchSelection() : null;
     const budgetRunId = "seo-" + crypto.randomUUID();
     const statement = env.CMS_AI_DB.prepare(
       "INSERT INTO seo_editorial_runs(run_id,budget_run_id,input_sha256,deadline,candidates_json,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(run_id) DO NOTHING",
@@ -359,7 +400,15 @@ export async function startEditorial(
       now,
     );
     const statements = trial
-      ? trialStatements(env, trial, value.runId, budgetRunId, now, deadline)
+      ? trialStatements(
+          env,
+          trial,
+          value.runId,
+          budgetRunId,
+          now,
+          deadline,
+          batch,
+        )
       : [];
     statements.push(statement);
     const runInsertIndex = statements.length - 1;
@@ -368,6 +417,19 @@ export async function startEditorial(
         env.CMS_AI_DB.prepare(
           "INSERT INTO seo_v5_registry_routes(run_id,policy_revision,text_model) SELECT run_id,?,? FROM seo_editorial_runs WHERE run_id=? AND budget_run_id=?",
         ).bind(route.policyRevision, route.model, value.runId, budgetRunId),
+      );
+    }
+    if (batchRoute) {
+      statements.push(
+        env.CMS_AI_DB.prepare(
+          "INSERT INTO seo_v6_runs(run_id,policy_revision,text_model,reasoning_effort) SELECT run_id,?,?,? FROM seo_editorial_runs WHERE run_id=? AND budget_run_id=?",
+        ).bind(
+          batchRoute.policyRevision,
+          batchRoute.model,
+          batchRoute.effort,
+          value.runId,
+          budgetRunId,
+        ),
       );
     }
     const inserted = (await env.CMS_AI_DB.batch(statements))[runInsertIndex];
@@ -393,6 +455,11 @@ async function advance(env: AppEnv, runId: string) {
   )
     .bind(runId)
     .first<{ text_model: string }>();
+  const batch = await env.CMS_AI_DB.prepare(
+    "SELECT 1 FROM seo_v6_runs WHERE run_id=?",
+  )
+    .bind(runId)
+    .first();
   const configuredModel = String(env.SEO_AI_MODEL);
   const legacyModel =
     configuredModel === "registry" &&
@@ -414,9 +481,10 @@ async function advance(env: AppEnv, runId: string) {
       run = (await runRow(env, runId))!;
       continue;
     }
-    if (!savedRoute && legacyModel === SEO_DEEPSEEK)
+    if (!batch && !savedRoute && legacyModel === SEO_DEEPSEEK)
       throw Error("seo_deepseek_retired");
     if (
+      !batch &&
       !savedRoute &&
       legacyModel === MUSE_MODEL &&
       !["parallel-free", "luna-legacy"].includes(
@@ -451,7 +519,8 @@ async function advance(env: AppEnv, runId: string) {
             ).bind(jobId, runId, run.candidate_index),
           ]
         : []),
-      ...(savedRoute ||
+      ...(batch ||
+      savedRoute ||
       (legacyModel === MUSE_MODEL &&
         env.SEO_SEARCH_PROVIDER === "parallel-free")
         ? [
@@ -463,12 +532,17 @@ async function advance(env: AppEnv, runId: string) {
               runId,
               run.candidate_index,
             ),
-            env.CMS_AI_DB.prepare(
-              "INSERT INTO seo_v5_effort_contracts(job_id,version,generation_version,max_completion_tokens,generation_effort) SELECT ?,1,2,48000,'max' WHERE EXISTS(SELECT 1 FROM seo_editorial_runs WHERE run_id=? AND job_id IS NULL AND status='pending' AND candidate_index=?)",
-            ).bind(jobId, runId, run.candidate_index),
+            ...(!batch
+              ? [
+                  env.CMS_AI_DB.prepare(
+                    "INSERT INTO seo_v5_effort_contracts(job_id,version,generation_version,max_completion_tokens,generation_effort) SELECT ?,1,2,48000,'max' WHERE EXISTS(SELECT 1 FROM seo_editorial_runs WHERE run_id=? AND job_id IS NULL AND status='pending' AND candidate_index=?)",
+                  ).bind(jobId, runId, run.candidate_index),
+                ]
+              : []),
           ]
         : []),
-      ...(!savedRoute &&
+      ...(!batch &&
+      !savedRoute &&
       legacyModel === MUSE_MODEL &&
       env.SEO_SEARCH_PROVIDER === "luna-legacy"
         ? [
@@ -506,6 +580,13 @@ async function advance(env: AppEnv, runId: string) {
         runId,
         run.candidate_index,
       ),
+      ...(batch
+        ? [
+            env.CMS_AI_DB.prepare(
+              "INSERT INTO seo_v6_jobs(job_id,run_id) SELECT id,run_id FROM seo_editorial_jobs WHERE id=?",
+            ).bind(jobId),
+          ]
+        : []),
       env.CMS_AI_DB.prepare(
         "UPDATE seo_editorial_runs SET job_id=? WHERE run_id=? AND job_id IS NULL AND status='pending' AND EXISTS(SELECT 1 FROM seo_editorial_jobs WHERE id=?)",
       ).bind(jobId, runId, jobId),
@@ -648,8 +729,11 @@ export async function editorialReport(env: AppEnv, input: unknown) {
             )
           ? row.status
           : "unresolved";
+    const run = await runRow(env, (input as { runId: string }).runId);
+    const job = run?.job_id ? await jobRow(env, run.job_id) : null;
     return {
       status,
+      ...(job?.batch ? await batchProgress(env, job) : {}),
       phase: row.phase,
       reason: row.review_rejected
         ? "confirmed_review_rejection"
@@ -684,8 +768,9 @@ export async function editorialStatus(env: AppEnv, input: unknown) {
   try {
     let run = await runRow(env, (input as { runId: string }).runId);
     if (!run) return { status: "unresolved" as const };
-    const retiredJob =
-      run.job_id && (await jobRow(env, run.job_id))?.model_version === 3;
+    const job = run.job_id ? await jobRow(env, run.job_id) : null;
+    const retiredJob = job?.model_version === 3;
+    const batch = job?.batch ? await batchProgress(env, job) : {};
     if (!retiredJob && run.status === "pending" && Date.now() >= run.deadline) {
       if (run.job_id) await markUnresolved(env, run.job_id);
       else
@@ -712,6 +797,7 @@ export async function editorialStatus(env: AppEnv, input: unknown) {
           : run.job_id && (await rejectionRow(env, run.job_id))
             ? "research_rejected"
             : run.status,
+      ...batch,
       ...(run.article_key ? { articleKey: run.article_key } : {}),
       ...(run.job_id && (await reviewRejectionRow(env, run.job_id))
         ? {
@@ -732,6 +818,129 @@ export async function editorialStatus(env: AppEnv, input: unknown) {
   }
 }
 
+async function batchProgress(env: AppEnv, job: EditorialJob) {
+  const poll = await env.CMS_AI_DB.prepare(
+    "SELECT next_poll_after FROM seo_v6_resume_polls WHERE job_id=?",
+  )
+    .bind(job.id)
+    .first<{ next_poll_after: number }>();
+  return {
+    batch: true as const,
+    jobId: job.id,
+    githubRunId: job.github_run_id,
+    nextPollAfter: poll?.next_poll_after ?? Date.now(),
+  };
+}
+
+async function scheduleBatchPoll(env: AppEnv, jobId: string, now: number) {
+  const after = now + SEO_BATCH_POLL_MS;
+  const result = await env.CMS_AI_DB.prepare(
+    "INSERT INTO seo_v6_resume_polls(job_id,next_poll_after) VALUES(?,?) ON CONFLICT(job_id) DO UPDATE SET next_poll_after=excluded.next_poll_after WHERE seo_v6_resume_polls.next_poll_after<=?",
+  )
+    .bind(jobId, after, now)
+    .run();
+  return result.meta.changes === 1;
+}
+
+async function seoBatchReadyToResume(
+  env: AppEnv,
+  jobId: string,
+  deadline: number,
+) {
+  const row = await env.CMS_AI_DB.prepare(
+    "SELECT r.call_id,r.file_id,r.batch_id,r.status,b.created_at FROM seo_batch_receipts r JOIN seo_budget_calls b ON b.id=r.call_id WHERE r.job_id=? AND r.status NOT IN ('complete','unresolved') ORDER BY b.created_at DESC LIMIT 1",
+  )
+    .bind(jobId)
+    .first<{
+      call_id: string;
+      file_id: string | null;
+      batch_id: string | null;
+      status: string;
+      created_at: number;
+    }>();
+  if (!row || row.status === "preparing" || row.status === "uploaded")
+    return true;
+  if (!row.file_id) throw Error("seo_batch_receipt");
+  try {
+    const batchId =
+      row.batch_id ??
+      (await findSubmittedBatch(env, row.file_id, row.call_id, row.created_at));
+    // When a create acknowledgement is lost, do not rerun until the provider
+    // confirms its identity. The deadline will close an unconfirmed job.
+    return batchId
+      ? await batchCanResume(env, batchId, row.file_id, row.call_id)
+      : false;
+  } catch (error) {
+    if (
+      error instanceof SeoBatchTerminal &&
+      row.batch_id &&
+      Date.now() < deadline
+    )
+      return true;
+    throw error;
+  }
+}
+
+// Service Binding only. The caller cannot choose a workflow, run or repository.
+export async function resumeEditorialAttempt(env: AppEnv, input: unknown) {
+  const unresolved = { status: "unresolved" as const };
+  if (
+    !enabled(env) ||
+    !input ||
+    typeof input !== "object" ||
+    Object.keys(input).join() !== "runId" ||
+    !("runId" in input) ||
+    typeof input.runId !== "string" ||
+    !runPattern.test(input.runId)
+  )
+    return unresolved;
+  try {
+    const run = await runRow(env, input.runId);
+    if (!run?.job_id || run.status !== "pending" || Date.now() >= run.deadline)
+      return unresolved;
+    const job = await jobRow(env, run.job_id);
+    if (!job?.batch) return unresolved;
+    const progress = await batchProgress(env, job);
+    const now = Date.now();
+    if (
+      !job.github_run_id ||
+      progress.nextPollAfter > now ||
+      !(await scheduleBatchPoll(env, job.id, now))
+    )
+      return {
+        status: "pending" as const,
+        nextPollAfter: Math.max(
+          now + SEO_BATCH_POLL_MS,
+          progress.nextPollAfter,
+        ),
+      };
+    const nextPollAfter = now + SEO_BATCH_POLL_MS;
+    if (!(await seoBatchReadyToResume(env, job.id, run.deadline)))
+      return { status: "pending" as const, nextPollAfter };
+    const candidate: Candidate = JSON.parse(run.candidates_json)[
+      job.candidate_index
+    ];
+    const site = seoSite(candidate.site)?.site;
+    if (!site || site.id !== job.site_id) return unresolved;
+    return {
+      status: (await rerunSeoEditorialJob(
+        env,
+        site,
+        job.github_run_id,
+        run.deadline,
+      ))
+        ? ("resumed" as const)
+        : ("pending" as const),
+      nextPollAfter,
+    };
+  } catch {
+    return {
+      status: "pending" as const,
+      nextPollAfter: Date.now() + SEO_BATCH_POLL_MS,
+    };
+  }
+}
+
 async function authorizedJob(
   env: AppEnv,
   identity: RunnerIdentity,
@@ -746,6 +955,13 @@ async function authorizedJob(
   const run = await runRow(env, job.run_id);
   if (!run || run.job_id !== job.id)
     throw new HttpError(409, "SEOジョブは終了しています。");
+  if (
+    (identity.runAttempt ?? 1) > 1 &&
+    (!job.batch ||
+      job.github_run_id !== identity.runId ||
+      job.status === "queued")
+  )
+    throw new HttpError(403, "SEO実行を確認できません。");
   if (bind && job.status === "queued" && job.model_version === 3)
     throw new HttpError(409, "seo_haiku_retired");
   if (bind && job.status === "queued") {
@@ -771,7 +987,7 @@ export async function handleSeoRunnerRequest(request: Request, env: AppEnv) {
   const operation = match[2] || "read";
   if (request.method !== (operation === "read" ? "GET" : "POST"))
     return json({ status: "method_not_allowed" }, 405);
-  const identity = await authenticateRunner(request, env, true);
+  const identity = await authenticateRunner(request, env, true, true);
   const { job, run } = await authorizedJob(
     env,
     identity,
@@ -806,6 +1022,7 @@ export async function handleSeoRunnerRequest(request: Request, env: AppEnv) {
         researchContract: job.research_contract,
         generationOutput: job.generation_output,
         editorialScope: job.editorial_scope,
+        ...(job.batch ? { batch: true } : {}),
         ...(await continuationPolicy(env, job.id)),
       },
     });
@@ -864,8 +1081,11 @@ export async function handleSeoRunnerRequest(request: Request, env: AppEnv) {
         if (await continuationRow(env, job.id))
           throw Error("seo_continuation_contract");
         if (
-          job.status !== "claimed" ||
-          job.next_step !== 0 ||
+          (job.batch
+            ? !["claimed", "generating", "generated", "publishing"].includes(
+                job.status,
+              )
+            : job.status !== "claimed" || job.next_step !== 0) ||
           Object.keys(body).length
         )
           throw new Error("state");
@@ -892,7 +1112,8 @@ export async function handleSeoRunnerRequest(request: Request, env: AppEnv) {
         }
       }
       if (
-        job.status !== "generated" ||
+        (job.status !== "generated" &&
+          !(job.batch && job.status === "publishing")) ||
         job.next_step !== JSON.parse(job.paths_json!).length ||
         Object.keys(body).join() !== "files"
       )
@@ -953,7 +1174,11 @@ export async function handleSeoRunnerRequest(request: Request, env: AppEnv) {
       );
     if (operation === "publish") {
       const paths: string[] = JSON.parse(job.paths_json || "[]");
-      if (job.status !== "generated" || job.next_step !== paths.length)
+      if (
+        (job.status !== "generated" &&
+          !(job.batch && job.status === "publishing")) ||
+        job.next_step !== paths.length
+      )
         throw new Error("generation_incomplete");
       if (job.protocol_version === 2) {
         const body = await readJsonObject(request);
@@ -969,6 +1194,8 @@ export async function handleSeoRunnerRequest(request: Request, env: AppEnv) {
           throw Error("seo_check_files");
         await assertReview(env, checkContext(job, run), body.filesSha256);
       }
+      if (job.batch && job.status === "publishing")
+        return json({ status: "publishing" });
       const changed = await env.CMS_AI_DB.prepare(
         "UPDATE seo_editorial_jobs SET status='publishing',publication_started=1 WHERE id=? AND status='generated'",
       )
@@ -978,6 +1205,13 @@ export async function handleSeoRunnerRequest(request: Request, env: AppEnv) {
       return json({ status: "publishing" });
     }
     const body = await readJsonObject(request);
+    if (
+      operation === "finish" &&
+      job.batch &&
+      job.status === "draft_pr" &&
+      body.prUrl === run.pr_url
+    )
+      return json(await editorialStatus(env, { runId: run.run_id }));
     if (
       operation === "finish" &&
       job.status === "publishing" &&
@@ -1000,6 +1234,20 @@ export async function handleSeoRunnerRequest(request: Request, env: AppEnv) {
     }
     throw new Error("state");
   } catch (error) {
+    if (job.batch && error instanceof SeoBatchPending) {
+      await scheduleBatchPoll(env, job.id, Date.now());
+      const phase =
+        operation === "propose"
+          ? "generation"
+          : "phase" in error
+            ? error.phase
+            : operation;
+      return json({
+        status: "pending",
+        phase,
+        nextPollAfter: Date.now() + SEO_BATCH_POLL_MS,
+      });
+    }
     await recordFailure(env, job, operation, error);
     await markUnresolved(env, job.id);
     return json({ status: "unresolved" });
@@ -1017,6 +1265,8 @@ async function skipJob(env: AppEnv, job: EditorialJob) {
   ]);
   if (changed[1].meta.changes === 1) await advance(env, job.run_id);
 }
+const SEO_BATCH_POLL_MS = 15 * 60_000;
+
 async function claimJob(
   env: AppEnv,
   job: EditorialJob,
@@ -1024,6 +1274,28 @@ async function claimJob(
   identity: RunnerIdentity,
   body: Record<string, unknown>,
 ) {
+  if (
+    job.batch &&
+    job.claim_recorded &&
+    ["claimed", "generating", "generated", "publishing"].includes(job.status)
+  ) {
+    if (
+      body.baseSha !== job.base_sha ||
+      body.generationOutput !== job.generation_output ||
+      body.editorialScope !== job.editorial_scope ||
+      body.reviewContinuation !== undefined
+    )
+      throw Error("source_commit");
+    const files = validateSourceFiles(identity.site, body.files);
+    const source = await env.CMS_AI_IMAGES.get(baseKey(job) + "/source.json");
+    if (!source || (await source.text()) !== JSON.stringify(files))
+      throw Error("source_commit");
+    return {
+      status: "claimed",
+      paths: JSON.parse(job.paths_json!),
+      articleKey: job.article_key,
+    };
+  }
   if (
     job.status !== "inspecting" ||
     typeof body.baseSha !== "string" ||
@@ -1129,6 +1401,8 @@ async function claimJob(
   // Keep legacy jobs on their original contract.
   let allocationHash: string | null = null;
   if (job.research_contract === 2) {
+    const batchRoute = job.batch ? await loadSeoBatchPolicy(env, job.id) : null;
+    if (job.batch && !batchRoute) throw Error("seo_batch_policy");
     const {
       baseline,
       planBytes,
@@ -1142,7 +1416,11 @@ async function claimJob(
       files,
       sourceHash,
       candidate.reason,
-      { ...job, review_scope: await reviewScopeVersion(env, job.id) },
+      {
+        ...job,
+        ...(batchRoute ? { batchRoute } : {}),
+        review_scope: await reviewScopeVersion(env, job.id),
+      },
     );
     const monthJst = jstMonth(Date.now());
     const monthly =
@@ -1164,6 +1442,7 @@ async function claimJob(
       generationAllocation,
       job.model_version,
       job.generation_output,
+      !!job.batch,
     );
     const modelMaximum =
       (job.model_version === 2 ||
@@ -1175,6 +1454,7 @@ async function claimJob(
             generationAllocation,
             job.model_version,
             job.generation_output,
+            !!job.batch,
           )
         : undefined;
     const reasons = [
@@ -1339,6 +1619,7 @@ async function claimJob(
 export function checkContext(job: EditorialJob, run: Run): CheckContext {
   return {
     modelVersion: job.model_version,
+    batch: !!job.batch,
     editorialScope: job.editorial_scope,
     planInstructions: job.plan_instructions,
     researchFocus: job.research_focus,
@@ -1691,11 +1972,46 @@ async function propose(
 ) {
   if (
     !job.claim_recorded ||
-    !["claimed", "generated"].includes(job.status) ||
-    body.step !== job.next_step ||
+    !Number.isSafeInteger(body.step) ||
+    (body.step as number) < 0 ||
     Object.keys(body).some((key) => key !== "step" && key !== "japanese")
   )
-    throw new Error("state");
+    throw Error("state");
+  const requestedStep = body.step as number;
+  const receiptKey = baseKey(job) + "/step-" + requestedStep + "-input.json";
+  const stepInput = JSON.stringify({
+    japanese: body.japanese ?? null,
+    step: requestedStep,
+  });
+  if (
+    job.batch &&
+    requestedStep < job.next_step &&
+    ["generating", "generated", "publishing"].includes(job.status)
+  ) {
+    const input = await env.CMS_AI_IMAGES.get(receiptKey);
+    const accepted = await env.CMS_AI_IMAGES.get(
+      baseKey(job) + "/step-" + requestedStep + ".json",
+    );
+    const audit = await env.CMS_AI_IMAGES.get(
+      baseKey(job) + "/step-" + requestedStep + "-call.json",
+    );
+    if (!input || (await input.text()) !== stepInput || !accepted || !audit)
+      throw Error("state");
+    const raw = await accepted.text();
+    const receipt = await audit.json<{ acceptedSha256: string }>();
+    if ((await sha256(raw)) !== receipt.acceptedSha256) throw Error("snapshot");
+    return {
+      status: "proposal_created",
+      file: JSON.parse(raw),
+      nextStep: requestedStep + 1,
+    };
+  }
+  if (
+    (!["claimed", "generated"].includes(job.status) &&
+      !(job.batch && job.status === "generating")) ||
+    body.step !== job.next_step
+  )
+    throw Error("state");
   if (await continuationRow(env, job.id))
     throw Error("seo_continuation_contract");
   const paths: string[] = JSON.parse(job.paths_json!);
@@ -1807,13 +2123,19 @@ async function propose(
     job.generation_syntax,
     job.code_token_repair,
   );
-  const callId = "seo-" + crypto.randomUUID();
-  const changed = await env.CMS_AI_DB.prepare(
-    "UPDATE seo_editorial_jobs SET status='generating',generation_started=1,call_id=? WHERE id=? AND status IN ('claimed','generated') AND next_step=?",
-  )
-    .bind(callId, job.id, job.next_step)
-    .run();
-  if (changed.meta.changes !== 1) throw new Error("state");
+  const callId =
+    job.batch && job.status === "generating"
+      ? job.call_id!
+      : "seo-" + crypto.randomUUID();
+  if (job.batch) await putSeoBatchEvidence(env, receiptKey, stepInput);
+  if (job.status !== "generating") {
+    const changed = await env.CMS_AI_DB.prepare(
+      "UPDATE seo_editorial_jobs SET status='generating',generation_started=1,call_id=? WHERE id=? AND status IN ('claimed','generated') AND next_step=?",
+    )
+      .bind(callId, job.id, job.next_step)
+      .run();
+    if (changed.meta.changes !== 1) throw new Error("state");
+  }
   const generated = await generateSeo(
     env,
     {
@@ -1837,6 +2159,7 @@ async function propose(
           jobId: job.id,
           version: job.model_version,
           generationVersion: job.generation_output,
+          ...(job.batch ? { batch: true } : {}),
         }
       : undefined,
   );
@@ -1863,19 +2186,35 @@ async function propose(
     assertTableContextPreserved(research.tableContext, content);
   if (job.next_step === 1) {
     // Persist formatting before later locales read the accepted Japanese source.
+    if (job.batch)
+      await putSeoBatchEvidence(
+        env,
+        baseKey(job) + "/formatted-ja.json",
+        JSON.stringify({ path: job.article_path, content: japanese }),
+      );
+    else {
+      const saved = await env.CMS_AI_IMAGES.put(
+        baseKey(job) + "/formatted-ja.json",
+        JSON.stringify({ path: job.article_path, content: japanese }),
+        { onlyIf: { etagDoesNotMatch: "*" } },
+      );
+      if (!saved) throw new Error("snapshot");
+    }
+  }
+  if (job.batch)
+    await putSeoBatchEvidence(
+      env,
+      baseKey(job) + "/step-" + job.next_step + ".json",
+      JSON.stringify({ path, content }),
+    );
+  else {
     const saved = await env.CMS_AI_IMAGES.put(
-      baseKey(job) + "/formatted-ja.json",
-      JSON.stringify({ path: job.article_path, content: japanese }),
+      baseKey(job) + "/step-" + job.next_step + ".json",
+      JSON.stringify({ path, content }),
       { onlyIf: { etagDoesNotMatch: "*" } },
     );
     if (!saved) throw new Error("snapshot");
   }
-  const saved = await env.CMS_AI_IMAGES.put(
-    baseKey(job) + "/step-" + job.next_step + ".json",
-    JSON.stringify({ path, content }),
-    { onlyIf: { etagDoesNotMatch: "*" } },
-  );
-  if (!saved) throw new Error("snapshot");
   if (job.research_contract === 2) {
     const proposal = await env.CMS_AI_IMAGES.get(
       "seo-proposals/" + callId + ".json",

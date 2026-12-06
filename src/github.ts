@@ -365,6 +365,45 @@ export async function dispatchSeoEditorialJob(
   if (response.status !== 204) throw new Error("seo_dispatch_failed");
 }
 
+export async function rerunSeoEditorialJob(
+  env: AppEnv,
+  site: SiteConfig,
+  githubRunId: string,
+  deadline: number,
+) {
+  if (!/^[1-9][0-9]*$/.test(githubRunId)) throw Error("seo_github_run");
+  const token = await createInstallationToken(env, site, deadline);
+  const path = `${GITHUB_API}/repos/${site.repository}/actions/runs/${githubRunId}`;
+  const request = (target: string, method: "GET" | "POST") =>
+    fetch(target, {
+      method,
+      headers: githubHeaders(token),
+      signal: AbortSignal.timeout(
+        Math.max(1, Math.min(30_000, deadline - Date.now())),
+      ),
+    });
+  const response = await request(path, "GET");
+  if (!response.ok) throw Error("seo_github_run");
+  const run = await response.json<{
+    id: number;
+    event: string;
+    head_branch: string;
+    path: string;
+    status: string;
+  }>();
+  if (
+    String(run.id) !== githubRunId ||
+    run.event !== "workflow_dispatch" ||
+    run.head_branch !== site.branch ||
+    run.path.split("@")[0] !== SEO_WORKFLOW_PATH
+  )
+    throw Error("seo_github_run");
+  if (run.status !== "completed" || Date.now() >= deadline) return false;
+  const rerun = await request(path + "/rerun", "POST");
+  if (rerun.status !== 201) throw Error("seo_github_rerun");
+  return true;
+}
+
 async function createAppJwt(env: AppEnv) {
   const clientId = String(env.CMS_AI_GITHUB_APP_CLIENT_ID || "").trim();
   const configuredPrivateKey = String(env.CMS_AI_GITHUB_APP_PRIVATE_KEY || "")

@@ -246,6 +246,194 @@ describe("SEO action runtime", () => {
       return result;
     });
   }
+  it.each([
+    ["claim", "plan"],
+    ["research", "discovery"],
+    ["propose", "generation"],
+    ["review", "review"],
+  ])(
+    "exits successfully while Batch %s is pending",
+    async (operation, phase) => {
+      await v2();
+      const prior = request.getMockImplementation()!;
+      runner.env.GITHUB_SHA = baseSha;
+      request.mockImplementation(async (op = "", body: any) => {
+        if (op === operation)
+          return { status: "pending", phase, nextPollAfter: now + 60_000 };
+        const result = await prior(op, body);
+        if (!op) result.policy.batch = true;
+        return result;
+      });
+      expect(await runner.executeJob()).toEqual({
+        status: "pending",
+        phase,
+        nextPollAfter: now + 60_000,
+      });
+      expect(request.mock.calls.map(([op]) => op)).not.toContain("unresolved");
+      expect(request.mock.calls.map(([op]) => op)).not.toContain("publish");
+      expect(github.mock.calls.some(([, method]) => method === "POST")).toBe(
+        false,
+      );
+      expect(pushed).toBe(false);
+    },
+  );
+
+  it("lets the same Batch job reconcile an interrupted CMS call without reporting unresolved", async () => {
+    await v2();
+    const prior = request.getMockImplementation()!;
+    runner.env.GITHUB_SHA = baseSha;
+    request.mockImplementation(async (operation = "", body: any) => {
+      if (operation === "research") throw new Error("seo_rpc");
+      const result = await prior(operation, body);
+      if (!operation) result.policy.batch = true;
+      return result;
+    });
+    expect(await runner.executeJob()).toEqual({
+      status: "pending",
+      phase: "research",
+      nextPollAfter: now + 60_000,
+    });
+    expect(request.mock.calls.map(([operation]) => operation)).not.toContain(
+      "unresolved",
+    );
+  });
+
+  it("stops a resumed Batch if the protected article or guidance changed on main", async () => {
+    await v2();
+    const prior = request.getMockImplementation()!;
+    const executePrior = execute.getMockImplementation()!;
+    const latest = "c".repeat(40);
+    runner.env.GITHUB_SHA = baseSha;
+    request.mockImplementation(async (operation = "", body: any) => {
+      const result = await prior(operation, body);
+      if (!operation) {
+        result.policy.batch = true;
+        result.job.status = "claimed";
+        result.job.baseSha = baseSha;
+      }
+      return result;
+    });
+    execute.mockImplementation(async (command, args, options) => {
+      if (command === "git" && args[0] === "rev-parse")
+        return { stdout: latest + "\n" };
+      if (command === "git" && args[0] === "diff" && args[3] === baseSha)
+        return { stdout: sourcePath + "\0" };
+      return executePrior(command, args, options);
+    });
+    expect(await runner.executeJob()).toMatchObject({
+      status: "unresolved",
+      diagnostic: { code: "seo_main_changed" },
+    });
+    const operations = request.mock.calls.map(([operation]) => operation);
+    expect(operations).not.toContain("claim");
+    expect(operations).not.toContain("research");
+    expect(operations).not.toContain("publish");
+    expect(pushed).toBe(false);
+  });
+
+  it("resumes the saved Batch on the same run and recovers a lost Draft response without another push or PR", async () => {
+    await v2();
+    const prior = request.getMockImplementation()!;
+    const executePrior = execute.getMockImplementation()!;
+    const githubPrior = github.getMockImplementation()!;
+    const remote = "b".repeat(40);
+    const branch = "codex/seo-" + jobId;
+    const repository = "acecore-systems/aceserver-portal";
+    const pr = {
+      state: "open",
+      draft: true,
+      number: 999,
+      base: { sha: baseSha, ref: "main", repo: { full_name: repository } },
+      head: { sha: remote, ref: branch, repo: { full_name: repository } },
+      html_url: "https://github.com/" + repository + "/pull/999",
+    };
+    let state = "inspecting";
+    let hasDraft = false;
+    let waitForResearch = true;
+    runner.env.GITHUB_SHA = baseSha;
+    request.mockImplementation(async (operation = "", body: any) => {
+      if (operation === "research" && waitForResearch) {
+        state = "claimed";
+        waitForResearch = false;
+        return {
+          status: "pending",
+          phase: "research",
+          nextPollAfter: now + 60_000,
+        };
+      }
+      const result = await prior(operation, body);
+      if (!operation) {
+        result.job.status = state;
+        result.job.baseSha = baseSha;
+        result.policy.batch = true;
+      }
+      if (operation === "publish") state = "publishing";
+      if (operation === "finish") state = "draft_pr";
+      return result;
+    });
+    execute.mockImplementation(async (command, args, options) => {
+      if (command === "git") {
+        if (args[0] === "ls-remote")
+          return {
+            stdout: pushed ? remote + "\trefs/heads/" + branch + "\n" : "",
+          };
+        if (args[0] === "rev-parse" && args[1] === "FETCH_HEAD")
+          return { stdout: remote + "\n" };
+        if (
+          args[0] === "rev-parse" &&
+          args[1] === "HEAD" &&
+          runner.stage === "push"
+        )
+          return { stdout: remote + "\n" };
+        if (args[0] === "rev-list")
+          return { stdout: remote + " " + baseSha + "\n" };
+        if (args[0] === "diff" && args[3] === "HEAD") return { stdout: "" };
+      }
+      return executePrior(command, args, options);
+    });
+    github.mockImplementation(async (path, method, body) => {
+      if (path.startsWith("/pulls?state=all&head="))
+        return hasDraft ? [pr] : [];
+      if (path.startsWith("/pulls?state=open") && hasDraft) return [pr];
+      if (method === "POST") {
+        hasDraft = true;
+        throw new Error("seo_github_response");
+      }
+      return githubPrior(path, method, body);
+    });
+    expect(await runner.executeJob()).toMatchObject({
+      status: "pending",
+      phase: "research",
+    });
+    expect(await runner.executeJob()).toMatchObject({
+      status: "pending",
+      phase: "publish",
+    });
+    expect(pushed).toBe(true);
+    for (const file of original)
+      await runner.write(
+        file,
+        original.map((entry) => entry.path),
+      );
+    expect(await runner.executeJob()).toEqual({
+      status: "draft_pr",
+      prUrl: pr.html_url,
+    });
+    expect(await runner.executeJob()).toEqual({ status: "draft_pr" });
+    expect(
+      github.mock.calls.filter(([, method]) => method === "POST"),
+    ).toHaveLength(1);
+    expect(
+      execute.mock.calls.filter(([, args]) => args[0] === "push"),
+    ).toHaveLength(1);
+    expect(
+      request.mock.calls.filter(([operation]) => operation === "finish"),
+    ).toHaveLength(1);
+    expect(request.mock.calls.map(([operation]) => operation)).not.toContain(
+      "unresolved",
+    );
+  });
+
   it("runs v2 fresh research and final nine-language AI review before publishing with the reviewed byte hash", async () => {
     await v2();
     expect((await runner.executeJob()).status).toBe("draft_pr");
