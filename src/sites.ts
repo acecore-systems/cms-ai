@@ -6,6 +6,7 @@ export type CommandSpec = {
 export type SiteConfig = {
   mergeAfterPagesPreview?: boolean;
   automatedTranslationScope?: string;
+  translationHandoff?: { manifest: string; sourcePattern: string };
   branch: string;
   canonicalUrl: string;
   cmsEditor?: { product: string; entry: string; configPath: string };
@@ -138,6 +139,10 @@ export const SITES = [
     ],
     automatedTranslationScope:
       "Japanese Stories, page JSON content, and site settings, navigation, and announcements",
+    translationHandoff: {
+      manifest: "src/i18n/pending-translations.json",
+      sourcePattern: String.raw`^src/content/(?:pages/[A-Za-z0-9._-]+\.json|site/(?:settings|navigation|announcements)\.json|stories/[A-Za-z0-9._-]+\.md)$`,
+    },
     id: "aceserver-portal",
     packageDirectory: ".",
     projectRoot: "",

@@ -24,6 +24,11 @@ import {
 } from "node:path";
 import { promisify } from "node:util";
 
+import {
+  readTranslationManifest,
+  translationManifestFor,
+} from "./translation-handoff.mjs";
+
 const execFileAsync = promisify(execFile);
 const jobId = process.argv[2] || process.env.CMS_AI_JOB_ID || "";
 const repository = process.env.GITHUB_REPOSITORY || "";
@@ -169,16 +174,24 @@ async function main() {
       status: "validating",
       summary: result.summary || "変更を検証しています。",
     });
-    const validation = await runValidation(policy);
+    const manifest = translationManifestFor(
+      process.env.CMS_AI_PREPARE_TRANSLATIONS === "true",
+      policy.translationHandoff,
+      changedPaths,
+    );
+    if (manifest) assertWritablePaths([manifest], policy);
+    const validation = await runValidation(policy, manifest);
 
     if (validation.ok) {
-      await createPullRequest(
-        job,
-        policy,
-        result,
-        existingBranch,
-        changedPaths,
-      );
+      if (manifest) {
+        await applyChanges(
+          [{ path: manifest, content: validation.manifestContent }],
+          policy,
+        );
+      }
+      const finalPaths = await getWorkingTreeChangedPaths();
+      assertWritablePaths(finalPaths, policy);
+      await createPullRequest(job, policy, result, existingBranch, finalPaths);
       return;
     }
 
@@ -230,6 +243,7 @@ function validatePolicy(value) {
     repository: requiredPolicyText(value.repository),
     sourcePrefixes: validatePrefixes(value.sourcePrefixes),
     validationCommands: validateCommands(value.validationCommands),
+    translationHandoff: value.translationHandoff,
     writablePrefixes: validatePrefixes(value.writablePrefixes),
   };
 
@@ -469,13 +483,29 @@ async function restoreChanges(originals) {
   }
 }
 
-async function runValidation(policy) {
+async function runValidation(policy, manifest) {
   await assertNoPersistedGitHubCredential();
   const nodeVersion = await readNodeVersion();
   const sandbox = await createValidationSandbox();
   const output = [];
-
+  let manifestContent;
   try {
+    if (manifest) {
+      const result = await runSandboxCommand(
+        sandbox.workspace,
+        policy.packageDirectory,
+        nodeVersion,
+        "npm",
+        ["run", "prepare:translation"],
+        false,
+      );
+      if (!result.ok)
+        return { ok: false, output: trimOutput(result.output, 4000) };
+      manifestContent = await readTranslationManifest(
+        sandbox.workspace,
+        manifest,
+      );
+    }
     const install = await runSandboxCommand(
       sandbox.workspace,
       policy.packageDirectory,
@@ -517,11 +547,22 @@ async function runValidation(policy) {
         };
       }
     }
+    if (
+      manifest &&
+      manifestContent !==
+        (await readTranslationManifest(sandbox.workspace, manifest))
+    ) {
+      throw new Error("検証中に翻訳引き継ぎファイルが変更されました。");
+    }
   } finally {
     await removeValidationSandbox(sandbox.root);
   }
 
-  return { ok: true, output: trimOutput(output.join("\n\n"), 4_000) };
+  return {
+    ok: true,
+    manifestContent,
+    output: trimOutput(output.join("\n\n"), 4_000),
+  };
 }
 
 async function assertNoPersistedGitHubCredential() {

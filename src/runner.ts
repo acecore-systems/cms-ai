@@ -87,6 +87,7 @@ async function readRunnerJob(
       repository: identity.site.repository,
       editorConfigPath: identity.site.cmsEditor?.configPath,
       sourcePrefixes: identity.site.sourcePrefixes,
+      translationHandoff: identity.site.translationHandoff,
       validationCommands: identity.site.validationCommands,
       writablePrefixes: identity.site.writablePrefixes,
     },
