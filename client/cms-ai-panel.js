@@ -32,11 +32,9 @@
     '  <form class="cms-ai-form">',
     '    <div class="cms-ai-form__actions"><textarea name="instruction" aria-label="メッセージ" rows="1" maxlength="4000" placeholder="メッセージを入力"></textarea><button class="cms-ai-form__submit" type="submit">送信</button></div>',
     '    <div class="cms-ai-attachments" aria-label="送信する画像"></div>',
-    '    <details class="cms-ai-options"><summary>参考画像・考える深さ</summary><div class="cms-ai-options__fields">',
+    '    <details class="cms-ai-options"><summary>参考画像</summary><div class="cms-ai-options__fields">',
     '      <label>参考画像<input class="cms-ai-image-input" type="file" accept="image/png,image/jpeg,image/webp" multiple aria-describedby="cms-ai-image-hint"></label>',
     '      <p class="cms-ai-form__hint" id="cms-ai-image-hint">PNG・JPEG・WebP、4枚まで／各2MB。画像の貼り付けもできます。添付は公開されません。</p>',
-    '      <label>考える深さ<select name="reasoningEffort" aria-label="考える深さ" required><option value="minimal">最小</option><option value="low">速い</option><option value="medium" selected>標準</option><option value="high">深い</option><option value="xhigh">より深い</option><option value="max">最大</option></select></label>',
-    '      <p class="cms-ai-form__hint">高いほど丁寧に考えますが、完了時間と利用量が増える場合があります。</p>',
     '      <p class="cms-ai-capability"></p>',
     "    </div></details>",
     '    <p class="cms-ai-form__status" role="status"></p>',
@@ -56,7 +54,6 @@
   const close = panel.querySelector(".cms-ai-panel__close");
   const submit = panel.querySelector(".cms-ai-form__submit");
   const instruction = form.elements.instruction;
-  const effort = form.elements.reasoningEffort;
   const messages = panel.querySelector(".cms-ai-messages");
   const conversationSelect = panel.querySelector(".cms-ai-conversation-select");
   const newConversation = panel.querySelector(".cms-ai-new-conversation");
@@ -251,8 +248,6 @@
   }
 
   function setConversation(next) {
-    if (conversation?.id !== next.id)
-      effort.value = next.reasoningEffort || "medium";
     const followLatest =
       conversation?.id !== next.id ||
       messages.scrollHeight - messages.scrollTop - messages.clientHeight <= 24;
@@ -270,7 +265,6 @@
     conversation = null;
     forgetConversation();
     instruction.value = "";
-    effort.value = session?.capabilities?.edit ? "medium" : "low";
     renderConversation();
     renderConversationList();
     renderComposer();
@@ -316,7 +310,7 @@
     turn.append(
       makeMessage(
         "user",
-        `あなた · Turn ${job.turnNumber || ""} · ${effortLabel(job.reasoningEffort)}`,
+        `あなた · Turn ${job.turnNumber || ""}`,
         job.instruction || "",
         { attachments: job.attachments, id: job.id },
       ),
@@ -391,7 +385,6 @@
     const atLimit = Number(conversation?.jobs?.length || 0) >= 30;
     submit.disabled = pending || merged || atLimit;
     instruction.disabled = pending || merged || atLimit;
-    effort.disabled = pending || merged || atLimit;
     imageInput.disabled = pending || merged || atLimit;
     conversationSelect.disabled = sending;
     newConversation.disabled = sending;
@@ -517,18 +510,6 @@
     return isPending(status)
       ? "依頼を確認しています。完了するとここに返答が表示されます。"
       : "処理結果を確認できません。";
-  }
-  function effortLabel(value) {
-    return (
-      {
-        minimal: "最小",
-        low: "速い",
-        medium: "標準",
-        high: "深い",
-        xhigh: "より深い",
-        max: "最大",
-      }[value] || "標準"
-    );
   }
   function readError(error, fallback) {
     return error instanceof Error && error.message ? error.message : fallback;

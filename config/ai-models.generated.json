@@ -1,12 +1,13 @@
 {
   "schema_version": 1,
-  "policy_revision": "2026-12-02.1",
+  "policy_revision": "2026-12-06.1",
   "features": {
     "cms.editor": {
-      "profile": "text.default",
-      "provider": "meta",
-      "api_model_id": "muse-ember-1.0",
-      "execution_mode": "realtime"
+      "profile": "text.cms.low",
+      "provider": "openai",
+      "api_model_id": "gpt-6.2-sol",
+      "execution_mode": "realtime",
+      "reasoning_effort": "low"
     },
     "seo.editorial": {
       "profile": "text.default",

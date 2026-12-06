@@ -36,7 +36,7 @@ const base = {
 
 describe("private image messages", () => {
   beforeEach(() => vi.clearAllMocks());
-  it("multipart画像のみとeffortを受け付ける", async () => {
+  it("旧パネルからのmultipartで画像を受け付け、effort指定を無視する", async () => {
     const form = new FormData();
     form.append("images", file());
     form.append("reasoningEffort", "high");
@@ -44,7 +44,7 @@ describe("private image messages", () => {
       new Request("https://site.test/", { method: "POST", body: form }),
     );
     expect(input.images).toHaveLength(1);
-    expect(input.reasoningEffort).toBe("high");
+    expect(input).not.toHaveProperty("reasoningEffort");
     expect(input.instruction).toMatch(/添付画像/);
   });
   it("画像なしの既存JSONリクエストも受け付ける", async () => {

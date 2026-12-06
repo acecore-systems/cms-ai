@@ -3,14 +3,14 @@ import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 
 describe("shared client and runner assets", () => {
-  it("会話UIはURL入力なしでrole・effort・画像添付を扱う", async () => {
+  it("会話UIはURL入力なしで権限・画像添付を扱う", async () => {
     const source = await readFile(
       new URL("../client/cms-ai-panel.js", import.meta.url),
       "utf8",
     );
     expect(source).toMatch(/AIと相談/);
     expect(source).toMatch(/session\?\.role/);
-    expect(source).toMatch(/reasoningEffort/);
+    expect(source).not.toMatch(/reasoningEffort|考える深さ/);
     expect(source).toMatch(/\/messages/);
     expect(source).not.toMatch(/targetUrl|referenceImage|対象URL/);
     expect(source).toMatch(/type="file"/);
@@ -48,13 +48,14 @@ describe("shared client and runner assets", () => {
     expect(workflow).toMatch(/timeout-minutes: 45/);
   });
 
-  it("Worker設定はCMSとSEOのMuseを指定する", async () => {
+  it("Worker設定に新規受付と旧SEOを処理するbindingがある", async () => {
     const config = await readFile(
       new URL("../wrangler.jsonc", import.meta.url),
       "utf8",
     );
     expect(config).not.toContain('"CMS_AI_MODEL"');
-    expect(config).toContain('"secret_name": "acecore-cms-meta-api-key"');
+    expect(config).toContain('"binding": "OPENAI_API_KEY_STORE"');
+    expect(config).toContain('"binding": "META_API_KEY_STORE"');
     expect(config).toContain('"SEO_AI_MODEL": "registry"');
     expect(config).toContain('"SEO_SEARCH_PROVIDER": "parallel-free"');
     expect(config).toMatch(/CMS_AI_IMAGES/);

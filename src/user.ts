@@ -15,7 +15,7 @@ import {
   methodNotAllowed,
   requiredText,
 } from "./http.ts";
-import { canEdit, parseReasoningEffort, type Job } from "./models.ts";
+import { canEdit, type Job } from "./models.ts";
 import {
   boundedRequest,
   deleteImages,
@@ -169,7 +169,6 @@ async function createMessageJob(
       attachments: input.images.map((image) => image.attachment),
       conversationId,
       instruction: input.instruction,
-      reasoningEffort: input.reasoningEffort,
       requestedBy: identity.email,
       requestedRole: identity.membership.role,
       siteId: identity.site.id,
@@ -341,7 +340,6 @@ export async function readMessageInput(request: Request) {
   const bounded = await boundedRequest(request);
   const files: File[] = [];
   let instruction: unknown;
-  let reasoningEffort: unknown;
 
   if (
     contentType.includes("multipart/form-data") ||
@@ -365,7 +363,6 @@ export async function readMessageInput(request: Request) {
     }
 
     instruction = form.get("instruction");
-    reasoningEffort = form.get("reasoningEffort");
   } else if (contentType.includes("application/json")) {
     const body: unknown = await bounded.json().catch(() => null);
 
@@ -374,7 +371,6 @@ export async function readMessageInput(request: Request) {
     }
 
     instruction = (body as Record<string, unknown>).instruction;
-    reasoningEffort = (body as Record<string, unknown>).reasoningEffort;
     if ("images" in body || "attachments" in body)
       throw new HttpError(400, "画像はファイルで添付してください。");
   } else {
@@ -389,7 +385,6 @@ export async function readMessageInput(request: Request) {
       (instruction === null || instruction === undefined || instruction === "")
         ? "添付画像について説明してください。"
         : requiredText(instruction, 4_000),
-    reasoningEffort: parseReasoningEffort(reasoningEffort),
   };
 }
 
