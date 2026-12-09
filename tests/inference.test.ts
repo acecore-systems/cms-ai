@@ -122,7 +122,7 @@ it.each([
   { profile: "text.fast" },
   { execution_mode: "batch" },
   { api_model_id: "" },
-  { reasoning_effort: "high" },
+  { reasoning_effort: "low" },
 ])("fails closed for an incompatible CMS selection %j", async (override) => {
   const original = selection.features["cms.editor"];
   selection.features["cms.editor"] = { ...original, ...override };
@@ -159,7 +159,7 @@ it.each([
     };
     const fetcher = mockCmsResponse((request) => {
       expect(request.model).toBe("fixture-editorial-model");
-      expect(request.reasoning).toEqual({ effort: "low" });
+      expect(request.reasoning).toEqual({ effort: "max" });
       expect(request.tools).toBeUndefined();
       expect(request.store).toBe(false);
       return {
@@ -250,10 +250,10 @@ describe("CMS inference", () => {
   );
 
   it.each([
-    ["low", "low"],
-    ["medium", "low"],
-    ["high", "low"],
-    ["max", "low"],
+    ["low", "max"],
+    ["medium", "max"],
+    ["high", "max"],
+    ["max", "max"],
   ] as const)(
     "CMSの編集へ%sを%sとして送りschema付き応答を検証する",
     async (effort, mappedEffort) => {
@@ -487,7 +487,7 @@ describe("CMS inference", () => {
     );
     const input = run.mock.calls[0][0];
     expect(input.model).toBe(cmsModel);
-    expect(input.reasoning.effort).toBe("low");
+    expect(input.reasoning.effort).toBe("max");
     expect(input.text.format.schema.required).toEqual([
       "summary",
       "clarification",
@@ -584,7 +584,7 @@ describe("CMS inference", () => {
 
     expect(calls).toHaveLength(1);
     expect(calls[0].model).toBe(cmsModel);
-    expect(calls[0].reasoning.effort).toBe("low");
+    expect(calls[0].reasoning.effort).toBe("max");
     expect(calls[0].text.format.type).toBe("json_schema");
     expect(calls[0].input.map((message: any) => message.role)).toEqual([
       "system",

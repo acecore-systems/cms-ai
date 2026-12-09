@@ -23,7 +23,7 @@ export function readRegistryMetaSelection(feature: "seo.editorial") {
 
 export function readRegistryCmsSelection(feature: "cms.editor"): {
   model: string;
-  effort: "low";
+  effort: "max";
   policyRevision: string;
 } {
   const model: Record<string, unknown> | undefined =
@@ -35,7 +35,7 @@ export function readRegistryCmsSelection(feature: "cms.editor"): {
     model?.profile !== "text.cms.low" ||
     model.provider !== "meta" ||
     model.execution_mode !== "realtime" ||
-    model.reasoning_effort !== "low" ||
+    model.reasoning_effort !== "max" ||
     typeof model.api_model_id !== "string" ||
     !/^[a-z0-9][a-z0-9._-]*$/u.test(model.api_model_id)
   ) {

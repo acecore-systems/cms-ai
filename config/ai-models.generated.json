@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
-  "policy_revision": "2026-12-09.1",
+  "policy_revision": "2026-12-09.2",
   "features": {
     "cms.editor": {
       "profile": "text.cms.low",
       "provider": "meta",
       "api_model_id": "muse-ember-1.1",
       "execution_mode": "realtime",
-      "reasoning_effort": "low"
+      "reasoning_effort": "max"
     },
     "seo.editorial": {
       "profile": "text.default",

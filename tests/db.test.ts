@@ -23,8 +23,8 @@ describe("conversation job storage", () => {
     });
 
     expect(result.turnNumber).toBe(2);
-    expect(result.reasoningEffort).toBe("low");
-    expect(inserted[7]).toBe("low");
+    expect(result.reasoningEffort).toBe("max");
+    expect(inserted[7]).toBe("max");
     expect(result.branchName).toBe("ai/cms-" + conversationId);
     expect(result.prUrl).toBe(prUrl);
     expect(inserted[11]).toBe(prUrl);

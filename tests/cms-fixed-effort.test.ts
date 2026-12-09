@@ -22,7 +22,7 @@ vi.mock("../src/github.ts", () => ({ dispatchCmsAiJob: async () => {} }));
 
 afterEach(() => vi.unstubAllGlobals());
 
-it("preserves historical effort and sends all new CMS jobs with the registry low setting", async () => {
+it("preserves historical effort and sends all new CMS jobs with the registry max setting", async () => {
   const m = await import("miniflare");
   const options = {
     modules: true,
@@ -127,7 +127,7 @@ it("preserves historical effort and sends all new CMS jobs with the registry low
       CMS_AI_DB: db,
       META_API_KEY_STORE: { get: async () => "fixture" },
     } as unknown as AppEnv;
-    for (const effort of [undefined, "max"]) {
+    for (const effort of [undefined, "low"]) {
       const response = await handleUserRequest(
         new Request("https://example.test/admin/api/ai/jobs", {
           method: "POST",
@@ -148,9 +148,9 @@ it("preserves historical effort and sends all new CMS jobs with the registry low
           job: { id: string; reasoningEffort: string };
         }
       ).job;
-      expect(created.reasoningEffort).toBe("low");
+      expect(created.reasoningEffort).toBe("max");
       const saved = (await getJob(env, created.id))!;
-      expect(saved.reasoningEffort).toBe("low");
+      expect(saved.reasoningEffort).toBe("max");
       const inference = await handleRunnerRequest(
         new Request("https://example.test/runner/inference", {
           method: "POST",
@@ -171,7 +171,7 @@ it("preserves historical effort and sends all new CMS jobs with the registry low
       expect(endpoint).toBe("https://api.meta.ai/v1/responses");
       expect(JSON.parse(String(outbound.body))).toMatchObject({
         model: catalogModel,
-        reasoning: { effort: "low" },
+        reasoning: { effort: "max" },
         text: { format: { strict: true } },
       });
     }

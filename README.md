@@ -6,9 +6,9 @@ AcecoreのSveltia CMS採用サイトで共用する、会話型CMS AI基盤で�
 
 ## 方針
 
-- 会話回答・編集案のモデルは Acecore AI 共通レジストリから配布される `config/ai-models.generated.json` の `cms.editor` で選びます。生成ファイルを更新するときは共通レジストリで再生成します。Meta Responses API の Muse Ember 1.1 / low でテキストと参考画像から会話回答・編集案を生成します。モデル自動切替やschemaを外した再送はしません。
+- 会話回答・編集案のモデルは Acecore AI 共通レジストリから配布される `config/ai-models.generated.json` の `cms.editor` で選びます。生成ファイルを更新するときは共通レジストリで再生成します。Meta Responses API の Muse Ember 1.1 / max でテキストと参考画像から会話回答・編集案を生成します。モデル自動切替やschemaを外した再送はしません。
 - 拒否・出力上限・不正形式は変更案として受理しません。応答検証の失敗には固定値の診断だけを使い、会話・ソース・画像・応答本文・推論過程をログに記録しません。
-- CMSの会話回答と編集案は権限にかかわらず Muse Ember 1.1 の推論強度 `low` を使います。旧パネルからの推論強度指定も無視します。
+- CMSの会話回答と編集案は権限にかかわらず Muse Ember 1.1 の推論強度 `max` を使います。旧パネルからの推論強度指定も無視します。
 - 週次SEOのBatch経路は記事の生成・校閲に共通設定の GPT-6.2 Sol / medium、検索に `parallel-free` を使います。v5で受付済みのジョブは保存済みのMuse契約に従います。[週次SEOの記事処理](docs/seo-batch.md)・[v5の検索と証拠](docs/seo-parallel-v5.md)
 - 質問、相談、修正依頼は同じ会話で扱い、対象URLの入力は求めません。
 - 会話にPNG・JPEG・WebPを1回4枚、各2MiBまで添付・貼り付けできます。画像のみの送信も可能です。画像生成は行いません。
