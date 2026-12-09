@@ -1,6 +1,6 @@
 # 旧CMSのMuse推論強度と保存形式
 
-以下は旧Workerの仕様です。現行のCMSは共通設定のGPT-6.2 Solを使い、新規依頼の推論強度を `low` に固定します。
+以下は旧Workerの仕様です。現行のCMSは共通設定の Muse Ember 1.1 を使い、新規依頼の推論強度を `max` に固定します。推論を含む出力上限は 12,000 トークン、呼び出しのタイムアウトは 120 秒です。未完了の応答は変更案として受理しません。[Meta の推論強度](https://dev.meta.ai/docs/reasoning)
 
 Muse Ember の指定値は `minimal`、`low`、`medium`、`high`、`xhigh`、`max`。`none` は使わない。相談専用の新規会話は `low`、編集可能な権限は `medium` を初期値とし、明示した値と会話の履歴を維持する。推論 token は出力枠に含まれ、深さを上げると所要時間や出力消費が増えうる。
 

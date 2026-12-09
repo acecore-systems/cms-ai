@@ -125,6 +125,7 @@ beforeEach(async () => {
     "0051_seo_v5_registry_routes.sql",
     "0052_seo_v6_runs.sql",
     "0053_seo_batch_receipts.sql",
+    "0054_seo_ember_11.sql",
   ])
     sql.exec(
       readFileSync(
@@ -259,11 +260,12 @@ beforeEach(async () => {
       const path = JSON.parse(
         /変更は次の許可pathだけ: (\[[^\n]*\])/.exec(job.instruction)![1],
       )[0];
+      const museModel = ["muse-ember-1.0", "muse-ember-1.1"].includes(
+        seoProvider?.model,
+      );
       await beforeRequest(
-        seoProvider?.model === "muse-ember-1.0"
-          ? "muse-ember-1.0"
-          : "gpt-6-luna",
-        seoProvider?.model === "muse-ember-1.0"
+        museModel ? seoProvider.model : "gpt-6-luna",
+        museModel
           ? musePayload(
               {
                 ...buildTextInferencePayload(_site, job, context),
@@ -273,6 +275,7 @@ beforeEach(async () => {
               },
               false,
               seoProvider?.reasoningEffort,
+              seoProvider.model,
             )
           : {
               max_completion_tokens: 12000,
@@ -1008,7 +1011,7 @@ describe("SEO durable editorial boundary", () => {
           { headers: { "content-type": "text/html" } },
         );
       const payload = JSON.parse(options.body);
-      const meta = payload.model === "muse-ember-1.0";
+      const meta = ["muse-ember-1.0", "muse-ember-1.1"].includes(payload.model);
       const input = JSON.parse(
         meta ? payload.messages[1].content : payload.input,
       );
@@ -1093,7 +1096,7 @@ describe("SEO durable editorial boundary", () => {
         return new Response(
           JSON.stringify({
             id: "chatcmpl-fixture",
-            model: "muse-ember-1.0",
+            model: payload.model,
             usage: { prompt_tokens: 1000, completion_tokens: 200 },
             choices: [
               {
@@ -1223,13 +1226,13 @@ describe("SEO durable editorial boundary", () => {
     if (parallel) {
       const saved = sql
         .prepare(
-          "SELECT r.policy_revision,r.text_model,m.text_model AS job_model FROM seo_v5_registry_routes r JOIN seo_editorial_jobs j ON j.run_id=r.run_id JOIN seo_v5_job_models m ON m.job_id=j.id WHERE j.id=?",
+          "SELECT r.policy_revision,r.provider_model,m.text_model AS job_contract FROM seo_v5_registry_routes r JOIN seo_editorial_jobs j ON j.run_id=r.run_id JOIN seo_v5_job_models m ON m.job_id=j.id WHERE j.id=?",
         )
         .get(jobId);
       expect(saved).toEqual({
         policy_revision: selection.policy_revision,
-        text_model: originalModel,
-        job_model: originalModel,
+        provider_model: originalModel,
+        job_contract: "muse-ember-1.0",
       });
       expect(() =>
         sql
@@ -1324,7 +1327,9 @@ describe("SEO durable editorial boundary", () => {
         expect(modelCalls).toHaveLength(5);
         expect(
           modelCalls
-            .filter((c) => c.model === "muse-ember-1.0")
+            .filter(
+              (c) => c.model === (parallel ? originalModel : "muse-ember-1.0"),
+            )
             .map((c) => c.phase),
         ).toEqual(
           parallel

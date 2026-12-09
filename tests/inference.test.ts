@@ -14,10 +14,10 @@ const site = getSiteById("homepage-hatt")!;
 const cmsModel = selection.features["cms.editor"].api_model_id;
 
 const cmsEnv = {
-  OPENAI_API_KEY_STORE: { get: async () => "fixture-key" },
-  META_API_KEY_STORE: {
+  META_API_KEY_STORE: { get: async () => "fixture-key" },
+  OPENAI_API_KEY_STORE: {
     get: async () => {
-      throw Error("unexpected Meta call");
+      throw Error("unexpected OpenAI call");
     },
   },
 } as AppEnv;
@@ -27,7 +27,7 @@ afterEach(() => vi.unstubAllGlobals());
 // Keep the existing proposal fixtures readable and send the real provider shape.
 function mockCmsResponse(run: (request: any) => unknown) {
   const fetcher = vi.fn(async (url: string, options: RequestInit) => {
-    expect(url).toBe("https://api.openai.com/v1/responses");
+    expect(url).toBe("https://api.meta.ai/v1/responses");
     expect(options.redirect).toBe("manual");
     expect(options.headers).toMatchObject({
       Authorization: "Bearer fixture-key",
@@ -94,11 +94,15 @@ it.each([
       const system = request.input[0];
       expect(system.role).toBe("system");
       if (scope) {
-        expect(system.content).toContain(scope);
-        expect(system.content).toContain("only the Japanese source change");
-        expect(system.content).toContain("only the requested locales");
+        expect(system.content[0].text).toContain(scope);
+        expect(system.content[0].text).toContain(
+          "only the Japanese source change",
+        );
+        expect(system.content[0].text).toContain("only the requested locales");
       } else {
-        expect(system.content).not.toContain("automatically translates");
+        expect(system.content[0].text).not.toContain(
+          "automatically translates",
+        );
       }
       return { response: { changes: [], clarification: "", summary: "確認" } };
     });
@@ -114,11 +118,11 @@ it.each([
 );
 
 it.each([
-  { provider: "meta" },
+  { provider: "openai" },
   { profile: "text.fast" },
   { execution_mode: "batch" },
   { api_model_id: "" },
-  { reasoning_effort: "high" },
+  { reasoning_effort: "low" },
 ])("fails closed for an incompatible CMS selection %j", async (override) => {
   const original = selection.features["cms.editor"];
   selection.features["cms.editor"] = { ...original, ...override };
@@ -142,7 +146,7 @@ it.each([
 
 it.each([
   ["fixture-editorial-model", true],
-  ["fixture-editorial-model-2026-12-01", true],
+  ["fixture-editorial-model-2026-12-01", false],
   ["fixture-editorial-model-2026-12-01-other", false],
   ["unrelated-model-2026-12-01", false],
 ] as const)(
@@ -155,7 +159,7 @@ it.each([
     };
     const fetcher = mockCmsResponse((request) => {
       expect(request.model).toBe("fixture-editorial-model");
-      expect(request.reasoning).toEqual({ effort: "low" });
+      expect(request.reasoning).toEqual({ effort: "max" });
       expect(request.tools).toBeUndefined();
       expect(request.store).toBe(false);
       return {
@@ -232,24 +236,24 @@ describe("CMS inference", () => {
         },
       );
       const messages = run.mock.calls[0][0].input;
-      expect(messages.at(-1).content).toContain(
+      expect(messages.at(-1).content[0].text).toContain(
         JSON.stringify({
           label: collection,
           create,
           fields: [{ label: field, widget: "string", required: true }],
         }),
       );
-      expect(messages.at(-1).content).toContain("b".repeat(40));
-      expect(messages[0].content).not.toContain(collection);
+      expect(messages.at(-1).content[0].text).toContain("b".repeat(40));
+      expect(messages[0].content[0].text).not.toContain(collection);
       expect(JSON.stringify(messages)).not.toContain("backend-only-marker");
     },
   );
 
   it.each([
-    ["low", "low"],
-    ["medium", "low"],
-    ["high", "low"],
-    ["max", "low"],
+    ["low", "max"],
+    ["medium", "max"],
+    ["high", "max"],
+    ["max", "max"],
   ] as const)(
     "CMSの編集へ%sを%sとして送りschema付き応答を検証する",
     async (effort, mappedEffort) => {
@@ -276,7 +280,7 @@ describe("CMS inference", () => {
       const result = await runInference(
         {
           SEO_AI_MODEL: "gpt-6-luna",
-          OPENAI_API_KEY_STORE: { get: getKey },
+          META_API_KEY_STORE: { get: getKey },
         } as unknown as AppEnv,
         site,
         job({ reasoningEffort: effort }),
@@ -299,7 +303,7 @@ describe("CMS inference", () => {
           },
         },
       });
-      expect(input.input.at(-1).content).toContain(
+      expect(input.input.at(-1).content[0].text).toContain(
         "見出しはmain内だけを修正してください。",
       );
       expect(result.changes).toEqual([change]);
@@ -398,16 +402,16 @@ describe("CMS inference", () => {
       vi.unstubAllGlobals();
     }
   });
-  it("CMSはOpenAIの認証不備時にMetaを呼ばない", async () => {
+  it("CMSはMetaの認証不備時にOpenAIを呼ばない", async () => {
     const fetcher = vi.fn();
-    const getMeta = vi.fn();
+    const getOpenAi = vi.fn();
     vi.stubGlobal("fetch", fetcher);
     await expect(
       runInference(
         {
           ...cmsEnv,
-          OPENAI_API_KEY_STORE: { get: async () => " " },
-          META_API_KEY_STORE: { get: getMeta },
+          META_API_KEY_STORE: { get: async () => " " },
+          OPENAI_API_KEY_STORE: { get: getOpenAi },
         },
         site,
         job(),
@@ -416,7 +420,7 @@ describe("CMS inference", () => {
       ),
     ).rejects.toMatchObject({ status: 503 });
     expect(fetcher).not.toHaveBeenCalled();
-    expect(getMeta).not.toHaveBeenCalled();
+    expect(getOpenAi).not.toHaveBeenCalled();
   });
 
   it("CMSはリダイレクトを追跡せずプロバイダーへ1回だけ送る", async () => {
@@ -439,7 +443,7 @@ describe("CMS inference", () => {
     ).rejects.toMatchObject({ status: 502, providerStatus: 307 });
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(fetcher).toHaveBeenCalledWith(
-      "https://api.openai.com/v1/responses",
+      "https://api.meta.ai/v1/responses",
       expect.objectContaining({ redirect: "manual" }),
     );
   });
@@ -483,7 +487,7 @@ describe("CMS inference", () => {
     );
     const input = run.mock.calls[0][0];
     expect(input.model).toBe(cmsModel);
-    expect(input.reasoning.effort).toBe("low");
+    expect(input.reasoning.effort).toBe("max");
     expect(input.text.format.schema.required).toEqual([
       "summary",
       "clarification",
@@ -580,7 +584,7 @@ describe("CMS inference", () => {
 
     expect(calls).toHaveLength(1);
     expect(calls[0].model).toBe(cmsModel);
-    expect(calls[0].reasoning.effort).toBe("low");
+    expect(calls[0].reasoning.effort).toBe("max");
     expect(calls[0].text.format.type).toBe("json_schema");
     expect(calls[0].input.map((message: any) => message.role)).toEqual([
       "system",

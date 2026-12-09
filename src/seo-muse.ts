@@ -1,4 +1,4 @@
-import { metaPayload, MUSE_MODEL } from "./meta.ts";
+import { metaPayload, MUSE_EMBER_MODEL, MUSE_MODEL } from "./meta.ts";
 import type { SeoMuseEffort } from "./seo-muse-effort.ts";
 import { assertStrictSchema } from "./seo-deepseek.ts";
 import { textSchema } from "./seo-text-schema.ts";
@@ -38,12 +38,20 @@ export function museCostBound(bytes: number, output: number) {
   return Math.ceil((bytes + 8192) * 0.3 + output * 1.5);
 }
 
+// The whole-run preflight keeps the historical conservative estimate. Each
+// call reserves against the price of its pinned model, with no cache discount.
+function museCallCost(model: unknown, input: number, output: number) {
+  return model === MUSE_EMBER_MODEL
+    ? Math.ceil((input * 7 + output * 35) / 100)
+    : Math.ceil(input * 0.3 + output * 1.5);
+}
+
 export function museUpperCost(payload: Record<string, unknown>) {
   const messages = payload.messages as any[],
     output = payload.max_tokens;
   const bytes = new TextEncoder().encode(JSON.stringify(payload)).length;
   if (
-    payload.model !== MUSE_MODEL ||
+    (payload.model !== MUSE_MODEL && payload.model !== MUSE_EMBER_MODEL) ||
     !["low", "medium", "max"].includes(payload.reasoning_effort as string) ||
     payload.store !== false ||
     !Array.isArray(messages) ||
@@ -58,7 +66,7 @@ export function museUpperCost(payload: Record<string, unknown>) {
       "max_tokens,messages,model,reasoning_effort,response_format,store"
   )
     throw Error("seo_muse_bound");
-  return museCostBound(bytes, output as number);
+  return museCallCost(payload.model, bytes + 8192, output as number);
 }
 
 export function validateMuseResponse(
@@ -76,7 +84,7 @@ export function validateMuseResponse(
     ![input, output].every((n) => Number.isSafeInteger(n) && n >= 0) ||
     input > bytes + 8192 ||
     output > (payload.max_tokens as number) ||
-    input * 0.3 + output * 1.5 > reserved ||
+    museCallCost(payload.model, input, output) > reserved ||
     raw?.model !== payload.model ||
     raw?.choices?.length !== 1 ||
     raw.choices[0]?.finish_reason !== "stop" ||

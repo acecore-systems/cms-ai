@@ -21,9 +21,9 @@ export function readRegistryMetaSelection(feature: "seo.editorial") {
   };
 }
 
-export function readRegistrySolSelection(feature: "cms.editor"): {
+export function readRegistryCmsSelection(feature: "cms.editor"): {
   model: string;
-  effort: "low";
+  effort: "max";
   policyRevision: string;
 } {
   const model: Record<string, unknown> | undefined =
@@ -33,9 +33,9 @@ export function readRegistrySolSelection(feature: "cms.editor"): {
     typeof selection.policy_revision !== "string" ||
     !/^\d{4}-\d{2}-\d{2}\.[1-9]\d*$/u.test(selection.policy_revision) ||
     model?.profile !== "text.cms.low" ||
-    model.provider !== "openai" ||
+    model.provider !== "meta" ||
     model.execution_mode !== "realtime" ||
-    model.reasoning_effort !== "low" ||
+    model.reasoning_effort !== "max" ||
     typeof model.api_model_id !== "string" ||
     !/^[a-z0-9][a-z0-9._-]*$/u.test(model.api_model_id)
   ) {

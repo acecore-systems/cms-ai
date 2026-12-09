@@ -1,10 +1,16 @@
 import { describeEditorConfig } from "./editor-config.ts";
-import { readRegistrySolSelection } from "./cms-model.ts";
+import { readRegistryCmsSelection } from "./cms-model.ts";
 import type { SeoMuseEffort } from "./seo-muse-effort.ts";
 import { SEO_LONG_TEXT_MS } from "./seo-time-bounds.ts";
 import { RETIRED_HAIKU_MODEL } from "./seo-model-retirement.ts";
 import { textSchema } from "./seo-text-schema.ts";
-import { MUSE_MODEL, runMeta, callMeta } from "./meta.ts";
+import {
+  MUSE_EMBER_MODEL,
+  MUSE_MODEL,
+  runMeta,
+  callMeta,
+  readMetaApiKey,
+} from "./meta.ts";
 import {
   musePayload,
   museUpperCost,
@@ -107,16 +113,19 @@ export async function runInference(
   if (seoProvider && purpose !== "seo") throw Error("seo_model_not_allowed");
   if (seoProvider?.maxCompletionTokens !== undefined) {
     if (
-      ![DEEPSEEK_MODEL, RETIRED_HAIKU_MODEL, MUSE_MODEL].includes(
-        seoProvider.model,
-      ) ||
+      ![
+        DEEPSEEK_MODEL,
+        RETIRED_HAIKU_MODEL,
+        MUSE_MODEL,
+        MUSE_EMBER_MODEL,
+      ].includes(seoProvider.model) ||
       seoProvider.maxCompletionTokens !== 48000
     )
       throw Error("seo_model_not_allowed");
     request.max_completion_tokens = seoProvider.maxCompletionTokens;
   }
   const cmsRoute =
-    purpose === "cms" ? readRegistrySolSelection("cms.editor") : undefined;
+    purpose === "cms" ? readRegistryCmsSelection("cms.editor") : undefined;
   const model = cmsRoute?.model ?? seoProvider?.model ?? "gpt-6-luna";
   if (
     purpose === "seo" &&
@@ -131,7 +140,10 @@ export async function runInference(
     if (purpose === "cms" && beforeRequest)
       throw Error("seo_model_not_allowed");
     response = cmsRoute
-      ? await callSolResponses(env, buildSolResponsesPayload(cmsRoute, request))
+      ? await callMetaResponses(
+          env,
+          buildMetaResponsesPayload(cmsRoute, request),
+        )
       : await runTextModel(
           env,
           model,
@@ -151,6 +163,7 @@ export async function runInference(
       model === DEEPSEEK_MODEL ||
       model === RETIRED_HAIKU_MODEL ||
       model === MUSE_MODEL ||
+      model === MUSE_EMBER_MODEL ||
       beforeRequest
     ) {
       throw new HttpError(
@@ -183,7 +196,7 @@ export async function runInference(
     parsed = parseInferenceResponse(
       site,
       cmsRoute
-        ? { response: readSolResponseText(response, cmsRoute.model) }
+        ? { response: readMetaResponseText(response, cmsRoute.model) }
         : response,
     );
   } catch (error) {
@@ -671,9 +684,9 @@ function openAiPayload(
   };
 }
 
-// The CMS route uses the stateless OpenAI Responses format.
-function buildSolResponsesPayload(
-  route: ReturnType<typeof readRegistrySolSelection>,
+// The CMS route uses the stateless Meta Responses format.
+function buildMetaResponsesPayload(
+  route: ReturnType<typeof readRegistryCmsSelection>,
   request: Record<string, unknown>,
 ) {
   const responseFormat = request.response_format;
@@ -683,17 +696,25 @@ function buildSolResponsesPayload(
     !isRecord(responseFormat) ||
     !isRecord(responseFormat.json_schema)
   )
-    throw Error("sol_request_invalid");
+    throw Error("meta_request_invalid");
   const input = request.messages.map((message) => {
     if (
       !isRecord(message) ||
       !["system", "assistant", "user"].includes(String(message.role))
     )
-      throw Error("sol_request_invalid");
+      throw Error("meta_request_invalid");
     if (typeof message.content === "string")
-      return { role: message.role, content: message.content };
+      return {
+        role: message.role,
+        content: [
+          {
+            type: message.role === "assistant" ? "output_text" : "input_text",
+            text: message.content,
+          },
+        ],
+      };
     if (message.role !== "user" || !Array.isArray(message.content))
-      throw Error("sol_request_invalid");
+      throw Error("meta_request_invalid");
     return {
       role: message.role,
       content: message.content.map((item) => {
@@ -706,9 +727,8 @@ function buildSolResponsesPayload(
           return {
             type: "input_image",
             image_url: item.image_url.url,
-            detail: "auto",
           };
-        throw Error("sol_request_invalid");
+        throw Error("meta_request_invalid");
       }),
     };
   });
@@ -731,18 +751,17 @@ function buildSolResponsesPayload(
   };
 }
 
-async function callSolResponses(
+async function callMetaResponses(
   env: AppEnv,
-  payload: ReturnType<typeof buildSolResponsesPayload>,
+  payload: ReturnType<typeof buildMetaResponsesPayload>,
 ): Promise<unknown> {
   let apiKey: string;
   try {
-    apiKey = (await env.OPENAI_API_KEY_STORE?.get())?.trim() || "";
+    apiKey = await readMetaApiKey(env);
   } catch {
-    throw new HttpError(503, "OpenAI APIの設定がありません。");
+    throw new HttpError(503, "Meta APIの設定がありません。");
   }
-  if (!apiKey) throw new HttpError(503, "OpenAI APIの設定がありません。");
-  const response = await fetch("https://api.openai.com/v1/responses", {
+  const response = await fetch("https://api.meta.ai/v1/responses", {
     method: "POST",
     redirect: "manual",
     headers: {
@@ -754,11 +773,11 @@ async function callSolResponses(
   });
   if (!response.ok) throw await providerFailure(response);
   const text = await response.text();
-  if (text.length > 2_000_000) throw Error("openai_response_too_large");
+  if (text.length > 2_000_000) throw Error("meta_response_too_large");
   return JSON.parse(text);
 }
 
-function readSolResponseText(value: unknown, expectedModel: string): string {
+function readMetaResponseText(value: unknown, expectedModel: string): string {
   const invalid = () =>
     new InferenceResponseError(
       "envelope",
@@ -775,16 +794,7 @@ function readSolResponseText(value: unknown, expectedModel: string): string {
         ? "AIの応答が出力上限に達したため、変更案を受け取りませんでした。"
         : "AIの応答が完了しなかったため、変更案を受け取りませんでした。",
     );
-  if (
-    !isRecord(value) ||
-    typeof value.model !== "string" ||
-    (value.model !== expectedModel &&
-      !(
-        value.model.startsWith(expectedModel + "-") &&
-        /^\d{4}-\d{2}-\d{2}$/u.test(value.model.slice(expectedModel.length + 1))
-      ))
-  )
-    throw invalid();
+  if (!isRecord(value) || value.model !== expectedModel) throw invalid();
   if (value.status !== "completed") {
     const reason = isRecord(value.incomplete_details)
       ? value.incomplete_details.reason
@@ -841,7 +851,7 @@ export async function runTextModel(
   onResponse?: (raw: unknown) => Promise<void>,
   seoEffort?: SeoMuseEffort,
 ): Promise<unknown> {
-  if (model === MUSE_MODEL) {
+  if (model === MUSE_MODEL || model === MUSE_EMBER_MODEL) {
     if (seoPinned) {
       if (
         !beforeRequest ||
@@ -873,7 +883,7 @@ export async function runTextModel(
       };
     }
     if (beforeRequest) throw Error("seo_model_not_allowed");
-    return runMeta(env, request, requestDeadline);
+    return runMeta(env, request, requestDeadline, model);
   }
   if (model === RETIRED_HAIKU_MODEL) throw Error("seo_haiku_retired");
   if (isWorkersAiTextModel(model)) {

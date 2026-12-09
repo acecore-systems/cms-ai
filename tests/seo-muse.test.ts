@@ -356,13 +356,25 @@ it("workerd D1 atomically registers v4 and requires its matching audit for reser
         .prepare("SELECT * FROM seo_v5_registry_routes WHERE run_id='root2'")
         .first(),
     ).toBeNull();
+    for (const name of ["0052_seo_v6_runs.sql", "0054_seo_ember_11.sql"]) {
+      await db.exec(
+        readFileSync(new URL("../migrations/" + name, import.meta.url), "utf8")
+          .replace(/--[^\n]*/g, "")
+          .replace(/\s+/g, " "),
+      );
+    }
+    expect(
+      await db
+        .prepare("SELECT * FROM seo_v5_model_calls WHERE job_id='new5'")
+        .first(),
+    ).toEqual(originalAudit);
     expect(
       await loadSeoV5TextModel({ CMS_AI_DB: db } as unknown as AppEnv, "new5"),
     ).toBe(MUSE_MODEL);
     await expect(
       db
         .prepare(
-          "INSERT INTO seo_v5_registry_routes VALUES('root2','2026-11-18.3','muse-ember-1.0')",
+          "INSERT INTO seo_v5_registry_routes(run_id,policy_revision,text_model) VALUES('root2','2026-11-18.3','muse-ember-1.0')",
         )
         .run(),
     ).rejects.toThrow(/seo_v5_registry_route_new_only/);
