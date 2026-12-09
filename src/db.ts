@@ -1,4 +1,4 @@
-import { readRegistrySolSelection } from "./cms-model.ts";
+import { readRegistryCmsSelection } from "./cms-model.ts";
 import type { AppEnv } from "./env.ts";
 import { HttpError } from "./http.ts";
 import {
@@ -211,7 +211,7 @@ export async function createJob(
     siteId: string;
   },
 ) {
-  const { effort } = readRegistrySolSelection("cms.editor");
+  const { effort } = readRegistryCmsSelection("cms.editor");
   const id = input.id || crypto.randomUUID();
   assertId(id);
   const conversationId = input.conversationId || id;

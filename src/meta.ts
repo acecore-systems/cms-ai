@@ -1,6 +1,7 @@
 import type { AppEnv } from "./env.ts";
 
-export const MUSE_MODEL = "muse-ember-1.0";
+export const MUSE_MODEL = "muse-ember-1.0"; // Historical SEO contract.
+export const MUSE_EMBER_MODEL = "muse-ember-1.1";
 
 export function metaPayload(
   request: Record<string, unknown>,
@@ -52,13 +53,7 @@ export async function callMeta(
   onResponse?: (raw: unknown) => Promise<void>,
   timeoutMs = 120_000,
 ) {
-  let key: string;
-  try {
-    key = (await env.META_API_KEY_STORE?.get())?.trim() || "";
-  } catch {
-    throw Error("meta_credentials_missing");
-  }
-  if (!key) throw Error("meta_credentials_missing");
+  const key = await readMetaApiKey(env);
   if (deadline !== undefined && Date.now() >= deadline)
     throw Error("meta_deadline");
   if (beforeRequest) await beforeRequest();
@@ -88,4 +83,15 @@ export async function callMeta(
   const raw = JSON.parse(body);
   if (onResponse) await onResponse(raw);
   return raw;
+}
+
+export async function readMetaApiKey(env: AppEnv) {
+  let key: string;
+  try {
+    key = (await env.META_API_KEY_STORE?.get())?.trim() || "";
+  } catch {
+    throw Error("meta_credentials_missing");
+  }
+  if (!key) throw Error("meta_credentials_missing");
+  return key;
 }

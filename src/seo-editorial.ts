@@ -415,8 +415,14 @@ export async function startEditorial(
     if (route) {
       statements.push(
         env.CMS_AI_DB.prepare(
-          "INSERT INTO seo_v5_registry_routes(run_id,policy_revision,text_model) SELECT run_id,?,? FROM seo_editorial_runs WHERE run_id=? AND budget_run_id=?",
-        ).bind(route.policyRevision, route.model, value.runId, budgetRunId),
+          "INSERT INTO seo_v5_registry_routes(run_id,policy_revision,text_model,provider_model) SELECT run_id,?,?,? FROM seo_editorial_runs WHERE run_id=? AND budget_run_id=?",
+        ).bind(
+          route.policyRevision,
+          MUSE_MODEL,
+          route.model,
+          value.runId,
+          budgetRunId,
+        ),
       );
     }
     if (batchRoute) {

@@ -125,7 +125,7 @@ it("preserves historical effort and sends all new CMS jobs with the registry low
     vi.stubGlobal("fetch", fetcher);
     const env = {
       CMS_AI_DB: db,
-      OPENAI_API_KEY_STORE: { get: async () => "fixture" },
+      META_API_KEY_STORE: { get: async () => "fixture" },
     } as unknown as AppEnv;
     for (const effort of [undefined, "max"]) {
       const response = await handleUserRequest(
@@ -168,7 +168,7 @@ it("preserves historical effort and sends all new CMS jobs with the registry low
         result: { changes: [] },
       });
       const [endpoint, outbound] = fetcher.mock.calls.at(-1)!;
-      expect(endpoint).toBe("https://api.openai.com/v1/responses");
+      expect(endpoint).toBe("https://api.meta.ai/v1/responses");
       expect(JSON.parse(String(outbound.body))).toMatchObject({
         model: catalogModel,
         reasoning: { effort: "low" },

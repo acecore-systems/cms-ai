@@ -21,7 +21,7 @@ export function readRegistryMetaSelection(feature: "seo.editorial") {
   };
 }
 
-export function readRegistrySolSelection(feature: "cms.editor"): {
+export function readRegistryCmsSelection(feature: "cms.editor"): {
   model: string;
   effort: "low";
   policyRevision: string;
@@ -33,7 +33,7 @@ export function readRegistrySolSelection(feature: "cms.editor"): {
     typeof selection.policy_revision !== "string" ||
     !/^\d{4}-\d{2}-\d{2}\.[1-9]\d*$/u.test(selection.policy_revision) ||
     model?.profile !== "text.cms.low" ||
-    model.provider !== "openai" ||
+    model.provider !== "meta" ||
     model.execution_mode !== "realtime" ||
     model.reasoning_effort !== "low" ||
     typeof model.api_model_id !== "string" ||
