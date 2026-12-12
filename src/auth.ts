@@ -1,6 +1,12 @@
 import { createRemoteJWKSet, jwtVerify } from "jose";
 
 import { getMembership } from "./db.ts";
+import {
+  EDITOR_ASSERTION_HEADER,
+  EDITOR_ASSERTION_REJECTED_MESSAGE,
+  isEditorAssertionSecretUsable,
+  verifyEditorAssertion,
+} from "./editor-assertion.ts";
 import type { AppEnv } from "./env.ts";
 import { HttpError } from "./http.ts";
 import type { Membership } from "./models.ts";
@@ -12,6 +18,8 @@ import {
 
 const ACCESS_HEADER = "Cf-Access-Jwt-Assertion";
 const DEFAULT_ADMIN_HOSTNAME = "cms-ai.acecore.net";
+// 署名方式のAD編集者はD1を参照しないため、固定の作成日時を持つ。
+const EDITOR_ASSERTION_MEMBERSHIP_TIMESTAMP = new Date(0).toISOString();
 const jwksByIssuer = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
 
 export type SiteIdentity = {
@@ -34,6 +42,11 @@ export async function authenticateSiteRequest(
     throw new HttpError(404, "このサイトではCMS AIを利用できません。");
   }
 
+  // 署名ヘッダーがあればAccess JWTは見ない。設定のないサイトはAccessへ戻さず拒否する。
+  if (request.headers.has(EDITOR_ASSERTION_HEADER)) {
+    return authenticateEditorAssertion(request, env, site);
+  }
+
   const audiences = getSiteAudiences(site, env.CMS_AI_SITE_AUDIENCES);
 
   if (audiences.length === 0) {
@@ -48,6 +61,41 @@ export async function authenticateSiteRequest(
   }
 
   return { email, membership, site };
+}
+
+async function authenticateEditorAssertion(
+  request: Request,
+  env: AppEnv,
+  site: SiteConfig,
+): Promise<SiteIdentity> {
+  const config = site.editorAssertion;
+
+  if (!config) {
+    throw new HttpError(401, EDITOR_ASSERTION_REJECTED_MESSAGE);
+  }
+
+  const secret = env[config.secretName];
+
+  if (!isEditorAssertionSecretUsable(secret)) {
+    throw new HttpError(503, "このサイトのCMS AI認証は準備中です。");
+  }
+
+  const subject = await verifyEditorAssertion(request, secret, site.id);
+  const email = `${subject.toLowerCase()}@${config.principalDomain}`;
+
+  return {
+    email,
+    membership: {
+      createdAt: EDITOR_ASSERTION_MEMBERSHIP_TIMESTAMP,
+      createdBy: "directory:" + site.id,
+      enabled: true,
+      principalEmail: email,
+      role: config.role,
+      siteId: site.id,
+      updatedAt: EDITOR_ASSERTION_MEMBERSHIP_TIMESTAMP,
+    },
+    site,
+  };
 }
 
 export async function authenticateAdminRequest(
