@@ -1,3 +1,5 @@
+import { ACE_UI_CSS } from "./ace-ui.generated.ts";
+
 import { authenticateAdminRequest } from "./auth.ts";
 import type { AppEnv } from "./env.ts";
 import { json, methodNotAllowed } from "./http.ts";
@@ -101,7 +103,8 @@ const HTML = `<!doctype html>
   </body>
 </html>`;
 
-const CSS = `:root {
+const CSS = `${ACE_UI_CSS}
+:root {
   color-scheme: light;
   font-family: Inter, ui-sans-serif, system-ui, sans-serif;
   color: #172033;
