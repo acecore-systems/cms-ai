@@ -19,6 +19,7 @@ export async function handleAdminUiRequest(request: Request, env: AppEnv) {
         "frame-ancestors 'none'",
         "script-src 'self'",
         "style-src 'self'",
+        "font-src 'self'",
       ].join("; "),
       "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
