@@ -6,7 +6,7 @@
 
 - GitHub上のユーザー向け文章、PR、レビュー返信は明示がない限り日本語で書く。
 - サイト固有値は`src/sites.ts`へ集約し、共通処理へhostname、repository、pathを直書きしない。
-- Cloudflare Access、D1の利用権限、GitHub Actions OIDCを別の認証境界として扱う。
+- Cloudflare Access、サイト別の編集者署名ヘッダー（editor assertion）、D1の利用権限、GitHub Actions OIDCを別の認証境界として扱う。editor assertionは`Cf-Access-Jwt-Assertion`とは独立に、サイト別secretのHMAC署名で検証し、secretと署名値をログへ出さない。
 - `chat`権限からファイル変更を作成できないことをサーバー側で強制する。
 - 変更はbranchとPRを経由する。サイト設定と呼び出しworkflowの双方で有効な場合に限り、editor/adminの変更を検証済みコミットのPagesプレビュー成功後に自動マージする。
 - CMS保存用GitHub AppやOAuth tokenをCMS AIへ流用しない。CMS AI Appはworkflow起動用actions-only tokenと、承認済み範囲の記事候補確認用contents/pull_requests read-only tokenをrepo限定で分離する。
