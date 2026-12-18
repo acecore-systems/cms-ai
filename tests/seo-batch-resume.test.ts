@@ -108,6 +108,7 @@ it("polls the durable provider receipt and reruns the same GitHub run only when 
     expect.objectContaining({ repository: "acecore-systems/aceserver-portal" }),
     "1234",
     deadline,
+    undefined,
   );
 
   now += 15 * 60_000;

@@ -111,18 +111,64 @@ async function readLimited(res: Response) {
 }
 
 async function request(env: AppEnv, path: string, init: RequestInit = {}) {
-  const key = (await env.OPENAI_API_KEY_STORE?.get())?.trim();
-  if (!key) throw Error("seo_batch_credentials_missing");
+  const stage =
+    path === "/files"
+      ? "upload"
+      : path === "/batches"
+        ? "submit"
+        : path.startsWith("/batches")
+          ? "batch_read"
+          : "file_read";
+  let key: string | undefined;
+  try {
+    key = (await env.OPENAI_API_KEY_STORE?.get())?.trim();
+    if (!key) throw Error();
+  } catch {
+    console.warn(
+      JSON.stringify({
+        event: "seo_batch_provider_unavailable",
+        stage,
+        code: "credentials",
+      }),
+    );
+    throw Error("seo_batch_credentials_missing");
+  }
   const headers = new Headers(init.headers);
   headers.set("Authorization", "Bearer " + key);
-  const res = await fetch(url + path, {
-    ...init,
-    headers,
-    redirect: "error",
-    signal: AbortSignal.timeout(25000),
-  });
+  let res: Response;
+  try {
+    res = await fetch(url + path, {
+      ...init,
+      headers,
+      redirect: "error",
+      signal: AbortSignal.timeout(25000),
+    });
+  } catch {
+    console.warn(
+      JSON.stringify({
+        event: "seo_batch_provider_unavailable",
+        stage,
+        code: "network",
+      }),
+    );
+    throw new SeoBatchPending();
+  }
   if (!res.ok) {
     await res.body?.cancel();
+    console.warn(
+      JSON.stringify({
+        event: "seo_batch_provider_unavailable",
+        stage,
+        code:
+          res.status === 429
+            ? "rate_limit"
+            : res.status >= 500
+              ? "server"
+              : [408, 409, 425].includes(res.status)
+                ? "transient"
+                : "rejected",
+      }),
+    );
     if ([408, 409, 425, 429].includes(res.status) || res.status >= 500)
       throw new SeoBatchPending();
     throw new SeoBatchTerminal();

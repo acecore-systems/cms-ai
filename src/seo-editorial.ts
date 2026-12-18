@@ -880,7 +880,10 @@ async function seoBatchReadyToResume(
       created_at: number;
     }>();
   if (!row || row.status === "preparing" || row.status === "uploaded")
-    return true;
+    return {
+      ready: true,
+      preparingCallId: row?.status === "preparing" ? row.call_id : undefined,
+    };
   if (!row.file_id) throw Error("seo_batch_receipt");
   try {
     const batchId =
@@ -888,16 +891,17 @@ async function seoBatchReadyToResume(
       (await findSubmittedBatch(env, row.file_id, row.call_id, row.created_at));
     // When a create acknowledgement is lost, do not rerun until the provider
     // confirms its identity. The deadline will close an unconfirmed job.
-    return batchId
+    const ready = batchId
       ? await batchCanResume(env, batchId, row.file_id, row.call_id)
       : false;
+    return { ready, preparingCallId: undefined };
   } catch (error) {
     if (
       error instanceof SeoBatchTerminal &&
       row.batch_id &&
       Date.now() < deadline
     )
-      return true;
+      return { ready: true, preparingCallId: undefined };
     throw error;
   }
 }
@@ -936,8 +940,8 @@ export async function resumeEditorialAttempt(env: AppEnv, input: unknown) {
         ),
       };
     const nextPollAfter = now + SEO_BATCH_POLL_MS;
-    if (!(await seoBatchReadyToResume(env, job.id, run.deadline)))
-      return { status: "pending" as const, nextPollAfter };
+    const resume = await seoBatchReadyToResume(env, job.id, run.deadline);
+    if (!resume.ready) return { status: "pending" as const, nextPollAfter };
     const candidate: Candidate = JSON.parse(run.candidates_json)[
       job.candidate_index
     ];
@@ -949,12 +953,22 @@ export async function resumeEditorialAttempt(env: AppEnv, input: unknown) {
         site,
         job.github_run_id,
         run.deadline,
+        resume.preparingCallId,
       ))
         ? ("resumed" as const)
         : ("pending" as const),
       nextPollAfter,
     };
-  } catch {
+  } catch (error) {
+    if (error instanceof Error && error.message === "seo_batch_resume_stopped")
+      return unresolved;
+    console.warn(
+      JSON.stringify({
+        event: "seo_batch_resume_unavailable",
+        stage: "resume",
+        code: "unavailable",
+      }),
+    );
     return {
       status: "pending" as const,
       nextPollAfter: Date.now() + SEO_BATCH_POLL_MS,
