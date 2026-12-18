@@ -116,6 +116,7 @@ export async function executeSeoBatch(
     await finish("unresolved");
     throw Error("seo_deadline");
   }
+  let stage = "upload";
   try {
     if (receipt.status === "preparing") {
       // Racing uploads have no inference side effects. Only the recorded file may be submitted.
@@ -130,6 +131,7 @@ export async function executeSeoBatch(
       receipt = { ...receipt, status: "uploaded", file_id: inputId };
     }
     const file = receipt.file_id!;
+    stage = receipt.status === "uploaded" ? "submit" : "reconcile";
     if (receipt.status === "uploaded" || receipt.status === "submitting") {
       let batch: string | null;
       if (receipt.status === "uploaded") {
@@ -157,6 +159,7 @@ export async function executeSeoBatch(
     }
     if (receipt.status !== "submitted" || !receipt.batch_id)
       throw new SeoBatchTerminal();
+    stage = "collect";
     const existing = await env.CMS_AI_IMAGES.get(resultKey);
     let raw: Record<string, any>;
     if (existing) raw = await existing.json();
@@ -177,6 +180,14 @@ export async function executeSeoBatch(
     await finish("complete");
     return raw;
   } catch (error) {
+    if (!(error instanceof SeoBatchPending))
+      console.warn(
+        JSON.stringify({
+          event: "seo_batch_interrupted",
+          stage,
+          code: error instanceof SeoBatchTerminal ? "terminal" : "unavailable",
+        }),
+      );
     if (error instanceof SeoBatchTerminal) {
       await finish("unresolved");
       throw error;

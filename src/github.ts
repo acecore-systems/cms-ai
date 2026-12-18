@@ -370,6 +370,7 @@ export async function rerunSeoEditorialJob(
   site: SiteConfig,
   githubRunId: string,
   deadline: number,
+  preparingCallId?: string,
 ) {
   if (!/^[1-9][0-9]*$/.test(githubRunId)) throw Error("seo_github_run");
   const token = await createInstallationToken(env, site, deadline);
@@ -390,6 +391,8 @@ export async function rerunSeoEditorialJob(
     head_branch: string;
     path: string;
     status: string;
+    conclusion: string | null;
+    run_attempt: number;
   }>();
   if (
     String(run.id) !== githubRunId ||
@@ -399,6 +402,47 @@ export async function rerunSeoEditorialJob(
   )
     throw Error("seo_github_run");
   if (run.status !== "completed" || Date.now() >= deadline) return false;
+  if (
+    run.conclusion !== "success" ||
+    !Number.isSafeInteger(run.run_attempt) ||
+    run.run_attempt < 1 ||
+    run.run_attempt >= 48
+  ) {
+    console.warn(
+      JSON.stringify({
+        event: "seo_batch_resume_stopped",
+        stage: "workflow",
+        code: "attempt_or_conclusion",
+      }),
+    );
+    throw Error("seo_batch_resume_stopped");
+  }
+  if (preparingCallId) {
+    await env.CMS_AI_DB.prepare(
+      "INSERT INTO seo_v6_preparation_attempts(call_id,first_attempt) VALUES(?,?) ON CONFLICT(call_id) DO NOTHING",
+    )
+      .bind(preparingCallId, run.run_attempt)
+      .run();
+    const baseline = await env.CMS_AI_DB.prepare(
+      "SELECT first_attempt FROM seo_v6_preparation_attempts WHERE call_id=?",
+    )
+      .bind(preparingCallId)
+      .first<{ first_attempt: number }>();
+    if (
+      !baseline ||
+      run.run_attempt < baseline.first_attempt ||
+      run.run_attempt - baseline.first_attempt >= 2
+    ) {
+      console.warn(
+        JSON.stringify({
+          event: "seo_batch_resume_stopped",
+          stage: "preparing",
+          code: "attempt_limit",
+        }),
+      );
+      throw Error("seo_batch_resume_stopped");
+    }
+  }
   const rerun = await request(path + "/rerun", "POST");
   if (rerun.status !== 201) throw Error("seo_github_rerun");
   return true;
