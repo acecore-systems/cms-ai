@@ -1,3 +1,4 @@
+import { seoBatchInputBytes, seoBatchPayload } from "./seo-batch-policy.ts";
 import { seoMuseEffort, type SeoMusePhase } from "./seo-muse-effort.ts";
 import { musePayload } from "./seo-muse.ts";
 import { deepseekPayload } from "./seo-deepseek.ts";
@@ -14,6 +15,7 @@ import { allocateGenerationInputs, stageBudget } from "./seo-stage-budget.ts";
 
 export type InputPreflightOptions = {
   editorial_scope?: 1 | 2;
+  batchRoute?: { model: string; effort: "medium" };
   model_version?: 1 | 2 | 3 | 4 | 5;
   generation_output?: 1 | 2;
   effort_policy?: 0 | 1;
@@ -75,18 +77,25 @@ export function inputPreflight(
   const bytes = (request: unknown, phase: SeoMusePhase) =>
     new TextEncoder().encode(
       JSON.stringify(
-        options.model_version === 4 || options.model_version === 5
-          ? musePayload(
+        options.batchRoute
+          ? seoBatchPayload(
+              options.batchRoute,
               request as Record<string, unknown>,
-              "input" in (request as object),
-              seoMuseEffort(options.effort_policy ?? 0, phase),
+              phase,
+              false,
             )
-          : options.model_version === 2
-            ? deepseekPayload(
+          : options.model_version === 4 || options.model_version === 5
+            ? musePayload(
                 request as Record<string, unknown>,
                 "input" in (request as object),
+                seoMuseEffort(options.effort_policy ?? 0, phase),
               )
-            : request,
+            : options.model_version === 2
+              ? deepseekPayload(
+                  request as Record<string, unknown>,
+                  "input" in (request as object),
+                )
+              : request,
       ),
     ).length;
   const planBytes = planInputBytes(article.source, options);
@@ -200,16 +209,26 @@ export function assessInputSizes(
   }
 
   const sizeReasons = [
-    ...(planBytes > stageBudget(options.budget_version).limits.plan
+    ...(planBytes >
+    (options.batchRoute
+      ? seoBatchInputBytes.plan
+      : stageBudget(options.budget_version).limits.plan)
       ? ["plan_input_exceeded"]
       : []),
     ...(reviewBytes >
-    stageBudget(options.budget_version, 1, options.review_output).limits.review
+    (options.batchRoute
+      ? seoBatchInputBytes.review
+      : stageBudget(options.budget_version, 1, options.review_output).limits
+          .review)
       ? ["baseline_review_input_exceeded"]
       : []),
     ...((
       options.retrieval_contract === 2
-        ? !generationAllocation
+        ? !generationAllocation ||
+          (!!options.batchRoute &&
+            generationInputs.some(
+              (input) => input.bytes > seoBatchInputBytes.generation,
+            ))
         : generationInputs.some(
             (input) =>
               input.bytes >
@@ -229,11 +248,14 @@ export function planInputBytes(
   rejectRetiredSeoModel(options.model_version);
   return new TextEncoder().encode(
     JSON.stringify(
-      (options.model_version === 4 || options.model_version === 5
-        ? (r: Record<string, unknown>) => musePayload(r, true)
-        : options.model_version === 2
-          ? (r: Record<string, unknown>) => deepseekPayload(r, true)
-          : (r: Record<string, unknown>) => r)(
+      (options.batchRoute
+        ? (r: Record<string, unknown>) =>
+            seoBatchPayload(options.batchRoute!, r, "plan", false)
+        : options.model_version === 4 || options.model_version === 5
+          ? (r: Record<string, unknown>) => musePayload(r, true)
+          : options.model_version === 2
+            ? (r: Record<string, unknown>) => deepseekPayload(r, true)
+            : (r: Record<string, unknown>) => r)(
         buildPlanRequest(
           source.content,
           2,

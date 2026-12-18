@@ -18,24 +18,25 @@
   panel.setAttribute("aria-label", "CMS AIとの会話");
   panel.innerHTML = [
     '<header class="cms-ai-panel__header">',
-    '  <div><div class="cms-ai-panel__title-row"><h2>CMS AI</h2><span class="cms-ai-role" hidden></span></div>',
-    '  <p class="cms-ai-panel__description">質問とサイト修正を、同じ会話で続けられます。</p></div>',
+    '  <div class="cms-ai-panel__title-row"><h2>CMS AI</h2><span class="cms-ai-role" hidden></span></div>',
+    '  <button class="cms-ai-new-conversation" type="button" hidden>＋ 新規</button>',
+    '  <button class="cms-ai-history-toggle" type="button" aria-expanded="false" aria-controls="cms-ai-history" hidden>会話履歴</button>',
     '  <button class="cms-ai-panel__close" type="button" aria-label="CMS AIパネルを閉じる">×</button>',
     "</header>",
     '<div class="cms-ai-auth" hidden><p class="cms-ai-auth__message">CMS AIを使うにはログインが必要です。</p><a class="cms-ai-auth__link" href="#">CMS AIにログイン</a></div>',
     '<div class="cms-ai-panel__body" hidden>',
-    '  <div class="cms-ai-conversation-bar">',
-    '    <label>会話履歴<select class="cms-ai-conversation-select"><option value="">新しい会話</option></select></label>',
-    '    <button class="cms-ai-new-conversation" type="button">＋ 新規</button>',
+    '  <div class="cms-ai-conversation-bar" id="cms-ai-history" hidden>',
+    '    <label>会話履歴<select class="cms-ai-conversation-select" aria-label="会話履歴"><option value="">新しい会話</option></select></label>',
     "  </div>",
     '  <ol class="cms-ai-messages" aria-live="polite"></ol>',
     '  <form class="cms-ai-form">',
-    '    <label>メッセージ<textarea name="instruction" maxlength="4000" placeholder="例: この画像を参考にトップページを直して"></textarea></label>',
-    '    <label>参考画像<input class="cms-ai-image-input" type="file" accept="image/png,image/jpeg,image/webp" multiple aria-describedby="cms-ai-image-hint"></label>',
+    '    <div class="cms-ai-form__actions"><textarea name="instruction" aria-label="メッセージ" rows="1" maxlength="4000" placeholder="メッセージを入力"></textarea><button class="cms-ai-form__submit" type="submit">送信</button></div>',
     '    <div class="cms-ai-attachments" aria-label="送信する画像"></div>',
-    '    <p class="cms-ai-form__hint" id="cms-ai-image-hint">PNG・JPEG・WebP、4枚まで／各2MB。画像の貼り付けもできます。添付は公開されません。</p>',
-    '    <div class="cms-ai-form__actions"><label>考える深さ<select name="reasoningEffort" required><option value="minimal">最小</option><option value="low">速い</option><option value="medium" selected>標準</option><option value="high">深い</option><option value="xhigh">より深い</option><option value="max">最大</option></select></label><button class="cms-ai-form__submit" type="submit">送信</button></div>',
-    '    <p class="cms-ai-capability"></p>',
+    '    <details class="cms-ai-options"><summary>参考画像</summary><div class="cms-ai-options__fields">',
+    '      <label>参考画像<input class="cms-ai-image-input" type="file" accept="image/png,image/jpeg,image/webp" multiple aria-describedby="cms-ai-image-hint"></label>',
+    '      <p class="cms-ai-form__hint" id="cms-ai-image-hint">PNG・JPEG・WebP、4枚まで／各2MB。画像の貼り付けもできます。添付は公開されません。</p>',
+    '      <p class="cms-ai-capability"></p>',
+    "    </div></details>",
     '    <p class="cms-ai-form__status" role="status"></p>',
     "  </form>",
     "</div>",
@@ -53,10 +54,11 @@
   const close = panel.querySelector(".cms-ai-panel__close");
   const submit = panel.querySelector(".cms-ai-form__submit");
   const instruction = form.elements.instruction;
-  const effort = form.elements.reasoningEffort;
   const messages = panel.querySelector(".cms-ai-messages");
   const conversationSelect = panel.querySelector(".cms-ai-conversation-select");
   const newConversation = panel.querySelector(".cms-ai-new-conversation");
+  const historyToggle = panel.querySelector(".cms-ai-history-toggle");
+  const historyBar = panel.querySelector(".cms-ai-conversation-bar");
   const formStatus = panel.querySelector(".cms-ai-form__status");
   const imageInput = panel.querySelector(".cms-ai-image-input");
   const attachments = panel.querySelector(".cms-ai-attachments");
@@ -82,9 +84,23 @@
   close.addEventListener("click", () => {
     panel.hidden = true;
     launcher.setAttribute("aria-expanded", "false");
+    launcher.focus();
   });
-  newConversation.addEventListener("click", startNewConversation);
+  function toggleHistory(open) {
+    historyBar.hidden = !open;
+    historyToggle.setAttribute("aria-expanded", String(open));
+  }
+  historyToggle.addEventListener("click", () => {
+    toggleHistory(historyBar.hidden);
+    if (!historyBar.hidden) conversationSelect.focus();
+  });
+  newConversation.addEventListener("click", () => {
+    toggleHistory(false);
+    startNewConversation();
+  });
   conversationSelect.addEventListener("change", () => {
+    toggleHistory(false);
+    historyToggle.focus();
     clearImages();
     const id = conversationSelect.value;
     if (!id) return startNewConversation();
@@ -165,16 +181,22 @@
   function showConversationUi() {
     auth.hidden = true;
     body.hidden = false;
+    newConversation.hidden = false;
+    historyToggle.hidden = false;
     roleBadge.hidden = false;
     roleBadge.textContent = session?.role || "chat";
     capability.textContent = session?.capabilities?.edit
-      ? "サイト変更を依頼すると、確認用Pull Requestを作成します。自動マージはしません。"
+      ? session.capabilities.mergeAfterPreview
+        ? "サイト変更は、検証とプレビューが成功すると自動マージし、公開に進みます。"
+        : "サイト変更を依頼すると、確認用Pull Requestを作成します。自動マージはしません。"
       : "この権限は相談専用です。ファイル変更やPull Request作成は行いません。";
   }
 
   function showAuthentication(error) {
     session = null;
     body.hidden = true;
+    newConversation.hidden = true;
+    historyToggle.hidden = true;
     auth.hidden = false;
     authMessage.textContent = readError(
       error,
@@ -226,11 +248,12 @@
   }
 
   function setConversation(next) {
-    if (conversation?.id !== next.id)
-      effort.value = next.reasoningEffort || "medium";
+    const followLatest =
+      conversation?.id !== next.id ||
+      messages.scrollHeight - messages.scrollTop - messages.clientHeight <= 24;
     conversation = next;
     rememberConversation(next.id);
-    renderConversation();
+    renderConversation(followLatest);
     renderConversationList();
     renderComposer();
   }
@@ -242,7 +265,6 @@
     conversation = null;
     forgetConversation();
     instruction.value = "";
-    effort.value = session?.capabilities?.edit ? "medium" : "low";
     renderConversation();
     renderConversationList();
     renderComposer();
@@ -264,7 +286,8 @@
     conversationSelect.value = selected;
   }
 
-  function renderConversation() {
+  function renderConversation(followLatest = true) {
+    const previousTop = messages.scrollTop;
     messages.replaceChildren();
     if (!conversation || !Array.isArray(conversation.jobs)) {
       const empty = document.createElement("li");
@@ -277,7 +300,7 @@
     }
     for (const job of conversation.jobs) messages.append(renderTurn(job));
     window.requestAnimationFrame(() => {
-      messages.scrollTop = messages.scrollHeight;
+      messages.scrollTop = followLatest ? messages.scrollHeight : previousTop;
     });
   }
 
@@ -287,7 +310,7 @@
     turn.append(
       makeMessage(
         "user",
-        `あなた · Turn ${job.turnNumber || ""} · ${effortLabel(job.reasoningEffort)}`,
+        `あなた · Turn ${job.turnNumber || ""}`,
         job.instruction || "",
         { attachments: job.attachments, id: job.id },
       ),
@@ -362,7 +385,6 @@
     const atLimit = Number(conversation?.jobs?.length || 0) >= 30;
     submit.disabled = pending || merged || atLimit;
     instruction.disabled = pending || merged || atLimit;
-    effort.disabled = pending || merged || atLimit;
     imageInput.disabled = pending || merged || atLimit;
     conversationSelect.disabled = sending;
     newConversation.disabled = sending;
@@ -488,18 +510,6 @@
     return isPending(status)
       ? "依頼を確認しています。完了するとここに返答が表示されます。"
       : "処理結果を確認できません。";
-  }
-  function effortLabel(value) {
-    return (
-      {
-        minimal: "最小",
-        low: "速い",
-        medium: "標準",
-        high: "深い",
-        xhigh: "より深い",
-        max: "最大",
-      }[value] || "標準"
-    );
   }
   function readError(error, fallback) {
     return error instanceof Error && error.message ? error.message : fallback;

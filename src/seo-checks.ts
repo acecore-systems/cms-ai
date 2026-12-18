@@ -1,3 +1,5 @@
+import { SeoBatchPending } from "./seo-batch.ts";
+import { putSeoBatchEvidence } from "./seo-batch-policy.ts";
 import {
   scopedReviewSchema,
   SCOPED_REVIEW_INSTRUCTION,
@@ -74,6 +76,7 @@ import {
 } from "./seo-parallel-flow.ts";
 
 export type CheckContext = {
+  batch?: boolean;
   editorialScope?: 1 | 2;
   sourceRecovery?: 1 | 2;
   modelVersion?: 1 | 2 | 3 | 4 | 5;
@@ -146,7 +149,7 @@ async function check(
   const table =
     phase === "discovery" ? "seo_discovery_checks" : "seo_editorial_checks";
   const hash = await sha256(JSON.stringify(input));
-  const callId = "seo-" + crypto.randomUUID();
+  let callId = "seo-" + crypto.randomUUID();
   const inserted = await env.CMS_AI_DB.prepare(
     `INSERT INTO ${table}(job_id,phase,call_id,input_sha256,created_at) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING`,
   )
@@ -154,40 +157,56 @@ async function check(
     .run();
   if (inserted.meta.changes !== 1) {
     const row = await env.CMS_AI_DB.prepare(
-      `SELECT status,input_sha256,result_sha256 FROM ${table} WHERE job_id=? AND phase=?`,
+      `SELECT status,input_sha256,result_sha256,call_id FROM ${table} WHERE job_id=? AND phase=?`,
     )
       .bind(context.jobId, phase)
-      .first<{ status: string; input_sha256: string; result_sha256: string }>();
-    if (!row || row.status !== "complete" || row.input_sha256 !== hash)
+      .first<{
+        status: string;
+        input_sha256: string;
+        result_sha256: string;
+        call_id: string;
+      }>();
+    if (
+      !row ||
+      row.input_sha256 !== hash ||
+      (row.status !== "complete" &&
+        !(context.batch && row.status === "started"))
+    )
       throw new Error("seo_check_conflict");
-    const saved = await env.CMS_AI_IMAGES.get(key(context, phase));
-    if (!saved) throw new Error("seo_check_evidence");
-    const value = await saved.json();
-    if ((await sha256(JSON.stringify(value))) !== row.result_sha256)
-      throw new Error("seo_check_evidence");
-    return value;
+    callId = row.call_id;
+    if (row.status === "complete") {
+      const saved = await env.CMS_AI_IMAGES.get(key(context, phase));
+      if (!saved) throw new Error("seo_check_evidence");
+      const value = await saved.json();
+      if ((await sha256(JSON.stringify(value))) !== row.result_sha256)
+        throw new Error("seo_check_evidence");
+      return value;
+    }
   }
   try {
-    if (
-      !(await env.CMS_AI_IMAGES.put(
-        key(context, phase + "-call"),
-        JSON.stringify({
-          phase,
-          callId,
-          inputSha256: hash,
-          responseKey: "seo-responses/" + callId + ".json",
-          resultKey: key(context, phase),
-          planCallKey: key(context, "plan-call"),
-        }),
-        { onlyIf: { etagDoesNotMatch: "*" } },
-      ))
+    const callInputs = JSON.stringify({
+      phase,
+      callId,
+      inputSha256: hash,
+      responseKey: "seo-responses/" + callId + ".json",
+      resultKey: key(context, phase),
+      planCallKey: key(context, "plan-call"),
+    });
+    if (context.batch)
+      await putSeoBatchEvidence(env, key(context, phase + "-call"), callInputs);
+    else if (
+      !(await env.CMS_AI_IMAGES.put(key(context, phase + "-call"), callInputs, {
+        onlyIf: { etagDoesNotMatch: "*" },
+      }))
     )
       throw new Error("seo_check_evidence");
     await live(env, context);
     const value = await action(callId);
     await live(env, context);
     const serialized = JSON.stringify(value);
-    if (
+    if (context.batch)
+      await putSeoBatchEvidence(env, key(context, phase), serialized);
+    else if (
       !(await env.CMS_AI_IMAGES.put(key(context, phase), serialized, {
         onlyIf: { etagDoesNotMatch: "*" },
         httpMetadata: { contentType: "application/json" },
@@ -199,9 +218,20 @@ async function check(
     )
       .bind(await sha256(serialized), context.jobId, phase, callId)
       .run();
-    if (saved.meta.changes !== 1) throw new Error("seo_check_conflict");
+    if (saved.meta.changes !== 1) {
+      const current = context.batch
+        ? await env.CMS_AI_DB.prepare(
+            `SELECT 1 FROM ${table} WHERE job_id=? AND phase=? AND call_id=? AND status='complete' AND result_sha256=?`,
+          )
+            .bind(context.jobId, phase, callId, await sha256(serialized))
+            .first()
+        : null;
+      if (!current) throw new Error("seo_check_conflict");
+    }
     return value;
   } catch (error) {
+    if (context.batch && error instanceof SeoBatchPending)
+      throw Object.assign(error, { phase });
     // Never return provider text to the runner/log. The durable call ID indexes
     // the private raw response, including concrete review issues when present.
     try {
@@ -640,6 +670,7 @@ export async function researchArticle(
       const response = await seoResponse(env, {
         jobId: context.jobId,
         modelVersion: context.modelVersion,
+        batch: context.batch,
         runId: context.budgetRunId,
         budgetVersion: context.budgetVersion,
         recovery: context.recovery,
@@ -699,6 +730,7 @@ export async function researchArticle(
         const response = await seoResponse(env, {
           jobId: context.jobId,
           modelVersion: context.modelVersion,
+          batch: context.batch,
           runId: context.budgetRunId,
           budgetVersion: context.budgetVersion,
           recovery: context.recovery,
@@ -811,6 +843,7 @@ export async function researchArticle(
       const response = await seoResponse(env, {
         jobId: context.jobId,
         modelVersion: context.modelVersion,
+        batch: context.batch,
         runId: context.budgetRunId,
         budgetVersion: context.budgetVersion,
         recovery: context.recovery,
@@ -1018,7 +1051,8 @@ export async function reviewArticle(
     if (context.contractVersion === 2) {
       const raw = JSON.stringify(finalFiles),
         path = key(context, "review-input");
-      if (
+      if (context.batch) await putSeoBatchEvidence(env, path, raw);
+      else if (
         !(await env.CMS_AI_IMAGES.put(path, raw, {
           onlyIf: { etagDoesNotMatch: "*" },
         }))
@@ -1041,6 +1075,7 @@ export async function reviewArticle(
     const response = await seoResponse(env, {
       jobId: context.jobId,
       modelVersion: context.modelVersion,
+      batch: context.batch,
       runId: context.budgetRunId,
       budgetVersion: context.budgetVersion,
       reviewOutput: context.reviewOutput,
@@ -1071,7 +1106,9 @@ export async function reviewArticle(
     return {
       version: reviewScope,
       kind: "ai_review",
-      checkedAt: new Date().toISOString(),
+      checkedAt: context.batch
+        ? await batchReviewTime(env, context, callId)
+        : new Date().toISOString(),
       filesSha256,
       files: value.files,
     };
@@ -1081,6 +1118,23 @@ export async function reviewArticle(
     checkedAt: string;
     filesSha256: string;
   };
+}
+
+async function batchReviewTime(
+  env: AppEnv,
+  context: CheckContext,
+  callId: string,
+) {
+  const check = await env.CMS_AI_DB.prepare(
+    "SELECT created_at FROM seo_budget_calls WHERE id=? AND run_id=? AND status='complete'",
+  )
+    .bind(callId, context.budgetRunId)
+    .first<{ created_at: number }>();
+  if (!check || check.created_at >= context.deadline)
+    throw Error("seo_check_evidence");
+  // The immutable charge timestamp is stable if the Worker stops between
+  // saving the verified review and committing the D1 receipt.
+  return new Date(check.created_at).toISOString();
 }
 
 export async function assertReview(

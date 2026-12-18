@@ -1,3 +1,6 @@
+import { readEditorConfig } from "./editor-config.mjs";
+import { rankSourcePaths } from "./source-ranking.mjs";
+import { mergeAfterPagesPreview } from "./merge-after-preview.mjs";
 import { execFile } from "node:child_process";
 import {
   cp,
@@ -20,6 +23,11 @@ import {
   sep,
 } from "node:path";
 import { promisify } from "node:util";
+
+import {
+  readTranslationManifest,
+  translationManifestFor,
+} from "./translation-handoff.mjs";
 
 const execFileAsync = promisify(execFile);
 const jobId = process.argv[2] || process.env.CMS_AI_JOB_ID || "";
@@ -50,6 +58,7 @@ const allowedExtensions = new Set([
   ".tsx",
 ]);
 let activeJob = null;
+let checkingMerge = false;
 
 if (!isUuid(jobId) || !runnerUrl || !runnerAudience || !repository) {
   throw new Error("CMS AI runnerの実行環境またはジョブIDが不正です。");
@@ -66,13 +75,46 @@ try {
 }
 
 async function main() {
-  const payload = await runnerRequest("/jobs/" + encodeURIComponent(jobId));
+  const mergeRequested = process.env.CMS_AI_MERGE_AFTER_PREVIEW === "true";
+  const payload = await runnerRequest(
+    "/jobs/" +
+      encodeURIComponent(jobId) +
+      (mergeRequested ? "?merge=pages" : ""),
+  );
   const job = payload?.job;
   const policy = validatePolicy(payload?.policy);
 
   validateJob(job, policy);
+  if (
+    policy.autoMergeEnabled &&
+    (!mergeRequested || !["editor", "admin"].includes(job.requestedRole))
+  ) {
+    throw new Error("このジョブでは自動マージできません。");
+  }
   activeJob = job;
 
+  if (
+    policy.autoMergeEnabled &&
+    job.prUrl &&
+    ["validating", "pr_created"].includes(job.status)
+  ) {
+    const pr = await readPullRequest(job.prUrl);
+    if (
+      pr.state === "MERGED" &&
+      pr.headRefName === job.branchName &&
+      pr.baseRefName === policy.baseBranch
+    ) {
+      const message =
+        "Pull Requestはマージ済みです。公開サイトへの反映はデプロイ後です。";
+      await updateStatus({
+        status: "merged",
+        prUrl: job.prUrl,
+        assistantMessage: message,
+        summary: message,
+      });
+      return;
+    }
+  }
   if (!["queued", "running", "validating"].includes(job.status)) {
     console.log("CMS AI job is already terminal:", job.status);
     return;
@@ -83,6 +125,7 @@ async function main() {
     summary: "AIが会話と関連ソースを確認しています。",
   });
   const existingBranch = await prepareConversationBranch(job, policy);
+  const editorConfig = await readEditorConfig(workspace, policy);
   let validationFeedback = "";
 
   for (let attempt = 1; attempt <= 3; attempt += 1) {
@@ -90,6 +133,7 @@ async function main() {
     const inference = await runnerRequest("/inference", {
       body: {
         files: sourceFiles,
+        ...(editorConfig ? { editorConfig } : {}),
         jobId,
         ...(validationFeedback
           ? { validationFeedback: trimOutput(validationFeedback, 12_000) }
@@ -117,9 +161,9 @@ async function main() {
     if (!changedPaths.length) {
       await updateStatus({
         assistantMessage:
-          result.summary || "現在の内容に追加のファイル変更はありません。",
+          "現在の内容と変更案に差分がありません。今回の依頼による追加のファイル変更はありません。",
         status: "responded",
-        summary: result.summary || "追加のファイル変更はありません。",
+        summary: "追加のファイル変更はありません。",
       });
       return;
     }
@@ -130,16 +174,24 @@ async function main() {
       status: "validating",
       summary: result.summary || "変更を検証しています。",
     });
-    const validation = await runValidation(policy);
+    const manifest = translationManifestFor(
+      process.env.CMS_AI_PREPARE_TRANSLATIONS === "true",
+      policy.translationHandoff,
+      changedPaths,
+    );
+    if (manifest) assertWritablePaths([manifest], policy);
+    const validation = await runValidation(policy, manifest);
 
     if (validation.ok) {
-      await createPullRequest(
-        job,
-        policy,
-        result,
-        existingBranch,
-        changedPaths,
-      );
+      if (manifest) {
+        await applyChanges(
+          [{ path: manifest, content: validation.manifestContent }],
+          policy,
+        );
+      }
+      const finalPaths = await getWorkingTreeChangedPaths();
+      assertWritablePaths(finalPaths, policy);
+      await createPullRequest(job, policy, result, existingBranch, finalPaths);
       return;
     }
 
@@ -184,17 +236,19 @@ function validatePolicy(value) {
   const policy = {
     autoMergeEnabled: value.autoMergeEnabled,
     baseBranch: requiredPolicyText(value.baseBranch),
+    editorConfigPath: value.editorConfigPath,
     canonicalUrl: requiredPolicyText(value.canonicalUrl),
     packageDirectory: String(value.packageDirectory || "."),
     projectRoot: String(value.projectRoot || ""),
     repository: requiredPolicyText(value.repository),
     sourcePrefixes: validatePrefixes(value.sourcePrefixes),
     validationCommands: validateCommands(value.validationCommands),
+    translationHandoff: value.translationHandoff,
     writablePrefixes: validatePrefixes(value.writablePrefixes),
   };
 
   if (
-    policy.autoMergeEnabled !== false ||
+    typeof policy.autoMergeEnabled !== "boolean" ||
     !/^[A-Za-z0-9._/-]+$/.test(policy.baseBranch) ||
     !/^https:\/\//.test(policy.canonicalUrl) ||
     !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(policy.repository) ||
@@ -320,17 +374,10 @@ async function prepareConversationBranch(job, policy) {
 
 async function collectSourceFiles(job, policy) {
   const allPaths = await walkDirectory(workspace);
-  const words = String(job.instruction || "")
-    .toLowerCase()
-    .split(/[^a-z0-9_-]+/)
-    .filter((word) => word.length >= 3);
-  const candidates = allPaths
-    .filter((path) => isSourcePath(path, policy))
-    .sort(
-      (left, right) =>
-        scorePath(right, words) - scorePath(left, words) ||
-        left.localeCompare(right),
-    );
+  const candidates = rankSourcePaths(
+    allPaths.filter((path) => isSourcePath(path, policy)),
+    job.instruction,
+  );
   const files = [];
   let totalBytes = 0;
 
@@ -380,18 +427,6 @@ async function walkDirectory(root, directory = root) {
   }
 
   return paths;
-}
-
-function scorePath(path, words) {
-  const lower = path.toLowerCase();
-  let score = 0;
-  if (lower.includes("/pages/")) score += 20;
-  if (lower.includes("/content/")) score += 15;
-  if (lower.includes("/components/")) score += 8;
-  if (lower.includes("/layouts/")) score += 8;
-  if (lower.includes("/styles/")) score += 6;
-  for (const word of words) if (lower.includes(word)) score += 10;
-  return score;
 }
 
 async function applyChanges(changes, policy) {
@@ -448,13 +483,29 @@ async function restoreChanges(originals) {
   }
 }
 
-async function runValidation(policy) {
+async function runValidation(policy, manifest) {
   await assertNoPersistedGitHubCredential();
   const nodeVersion = await readNodeVersion();
   const sandbox = await createValidationSandbox();
   const output = [];
-
+  let manifestContent;
   try {
+    if (manifest) {
+      const result = await runSandboxCommand(
+        sandbox.workspace,
+        policy.packageDirectory,
+        nodeVersion,
+        "npm",
+        ["run", "prepare:translation"],
+        false,
+      );
+      if (!result.ok)
+        return { ok: false, output: trimOutput(result.output, 4000) };
+      manifestContent = await readTranslationManifest(
+        sandbox.workspace,
+        manifest,
+      );
+    }
     const install = await runSandboxCommand(
       sandbox.workspace,
       policy.packageDirectory,
@@ -496,11 +547,22 @@ async function runValidation(policy) {
         };
       }
     }
+    if (
+      manifest &&
+      manifestContent !==
+        (await readTranslationManifest(sandbox.workspace, manifest))
+    ) {
+      throw new Error("検証中に翻訳引き継ぎファイルが変更されました。");
+    }
   } finally {
     await removeValidationSandbox(sandbox.root);
   }
 
-  return { ok: true, output: trimOutput(output.join("\n\n"), 4_000) };
+  return {
+    ok: true,
+    manifestContent,
+    output: trimOutput(output.join("\n\n"), 4_000),
+  };
 }
 
 async function assertNoPersistedGitHubCredential() {
@@ -696,7 +758,9 @@ async function createPullRequest(
       (entry) => "- `" + entry.command + " " + entry.args.join(" ") + "`",
     ),
     "",
-    "自動マージは行いません。内容とCIを確認してからマージしてください。",
+    policy.autoMergeEnabled
+      ? "Cloudflare Pagesのプレビュー成功後に自動マージします。"
+      : "自動マージは行いません。内容とCIを確認してからマージしてください。",
   ].join("\n");
   const title = "CMS AI: " + trimOneLine(result.summary || "サイト修正", 80);
   const pulls = await listPullRequests(job.branchName);
@@ -739,6 +803,37 @@ async function createPullRequest(
     prUrl = findPullRequestUrl(output);
   }
 
+  if (policy.autoMergeEnabled) {
+    await updateStatus({
+      status: "validating",
+      prUrl,
+      changedPaths: latestChangedPaths,
+      assistantMessage: null,
+      summary: "プレビューを確認しています。",
+    });
+    checkingMerge = true;
+    const sha = (await runRequired("git", ["rev-parse", "HEAD"])).trim();
+    const outcome = await mergeAfterPagesPreview({
+      repository,
+      prUrl,
+      sha,
+      branch: job.branchName,
+      base: policy.baseBranch,
+      api: async (...args) =>
+        JSON.parse(await runRequired("gh", ["api", ...args])),
+    });
+    const message = outcome.merged
+      ? "変更をマージしました。公開サイトへの反映はデプロイ後です。"
+      : outcome.message;
+    await updateStatus({
+      status: outcome.merged ? "merged" : "pr_created",
+      prUrl,
+      assistantMessage: message,
+      summary: message,
+    });
+    return;
+  }
+
   await updateStatus({
     assistantMessage:
       result.summary || "Pull Requestを作成し、確認できる状態にしました。",
@@ -764,6 +859,7 @@ async function getBranchChangedPaths(policy) {
   const output = await runRequired("git", [
     "diff",
     "--name-only",
+    "--no-renames",
     `origin/${policy.baseBranch}...HEAD`,
   ]);
   return uniquePaths(output);
@@ -909,7 +1005,7 @@ async function readPullRequest(url) {
     "--repo",
     repository,
     "--json",
-    "state,url",
+    "state,url,headRefName,baseRefName",
   ]);
   try {
     return JSON.parse(output);
@@ -943,6 +1039,28 @@ async function updateStatus(body) {
 }
 
 async function reportFailure(message) {
+  // Leave a resumable PR if the final GitHub or Worker response was lost.
+  if (checkingMerge && activeJob?.status === "validating") {
+    const current = await runnerRequest(
+      "/jobs/" + encodeURIComponent(jobId),
+    ).catch(() => null);
+    if (current?.job?.status === "validating" && current.job.prUrl) {
+      const pr = await readPullRequest(current.job.prUrl).catch(() => null);
+      if (!pr) return;
+      const merged =
+        pr.state === "MERGED" && pr.headRefName === activeJob.branchName;
+      const summary = merged
+        ? "Pull Requestはマージ済みです。公開サイトへの反映はデプロイ後です。"
+        : "自動マージの確認を中断しました。Pull Requestを確認してください。";
+      await updateStatus({
+        status: merged ? "merged" : "pr_created",
+        prUrl: current.job.prUrl,
+        assistantMessage: summary,
+        summary,
+      });
+    }
+    return;
+  }
   if (
     !activeJob ||
     !["queued", "running", "validating"].includes(activeJob.status)
@@ -1039,7 +1157,11 @@ async function runCommand(command, args, options = {}) {
     });
     return {
       ok: true,
-      output: String(result.stdout || "") + String(result.stderr || ""),
+      // gh emits human-readable hints to stderr even for successful JSON calls.
+      output:
+        command === "gh"
+          ? String(result.stdout || "")
+          : String(result.stdout || "") + String(result.stderr || ""),
     };
   } catch (error) {
     return {

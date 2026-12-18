@@ -1,8 +1,12 @@
 import type { AppEnv } from "./env.ts";
 
-export const MUSE_MODEL = "muse-ember-1.0";
+export const MUSE_MODEL = "muse-ember-1.0"; // Historical SEO contract.
+export const MUSE_EMBER_MODEL = "muse-ember-1.1";
 
-export function metaPayload(request: Record<string, unknown>) {
+export function metaPayload(
+  request: Record<string, unknown>,
+  model = MUSE_MODEL,
+) {
   const schema = (request.response_format as any)?.json_schema;
   if (
     !Array.isArray(request.messages) ||
@@ -12,7 +16,7 @@ export function metaPayload(request: Record<string, unknown>) {
   )
     throw Error("meta_request_invalid");
   return {
-    model: MUSE_MODEL,
+    model,
     messages: request.messages,
     max_tokens: request.max_completion_tokens,
     reasoning_effort: request.reasoning_effort ?? "medium",
@@ -28,10 +32,11 @@ export async function runMeta(
   env: AppEnv,
   request: Record<string, unknown>,
   deadline?: number,
+  model = MUSE_MODEL,
 ) {
-  const raw = await callMeta(env, metaPayload(request), deadline);
+  const raw = await callMeta(env, metaPayload(request, model), deadline);
   if (
-    raw?.model !== MUSE_MODEL ||
+    raw?.model !== model ||
     raw?.choices?.length !== 1 ||
     raw.choices[0]?.finish_reason !== "stop" ||
     typeof raw.choices[0]?.message?.content !== "string"
@@ -48,13 +53,7 @@ export async function callMeta(
   onResponse?: (raw: unknown) => Promise<void>,
   timeoutMs = 120_000,
 ) {
-  let key: string;
-  try {
-    key = (await env.META_API_KEY_STORE?.get())?.trim() || "";
-  } catch {
-    throw Error("meta_credentials_missing");
-  }
-  if (!key) throw Error("meta_credentials_missing");
+  const key = await readMetaApiKey(env);
   if (deadline !== undefined && Date.now() >= deadline)
     throw Error("meta_deadline");
   if (beforeRequest) await beforeRequest();
@@ -84,4 +83,15 @@ export async function callMeta(
   const raw = JSON.parse(body);
   if (onResponse) await onResponse(raw);
   return raw;
+}
+
+export async function readMetaApiKey(env: AppEnv) {
+  let key: string;
+  try {
+    key = (await env.META_API_KEY_STORE?.get())?.trim() || "";
+  } catch {
+    throw Error("meta_credentials_missing");
+  }
+  if (!key) throw Error("meta_credentials_missing");
+  return key;
 }

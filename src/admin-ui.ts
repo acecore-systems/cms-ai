@@ -1,3 +1,5 @@
+import { ACE_UI_CSS } from "./ace-ui.generated.ts";
+
 import { authenticateAdminRequest } from "./auth.ts";
 import type { AppEnv } from "./env.ts";
 import { json, methodNotAllowed } from "./http.ts";
@@ -17,6 +19,7 @@ export async function handleAdminUiRequest(request: Request, env: AppEnv) {
         "frame-ancestors 'none'",
         "script-src 'self'",
         "style-src 'self'",
+        "font-src 'self'",
       ].join("; "),
       "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
@@ -101,7 +104,8 @@ const HTML = `<!doctype html>
   </body>
 </html>`;
 
-const CSS = `:root {
+const CSS = `${ACE_UI_CSS}
+:root {
   color-scheme: light;
   font-family: Inter, ui-sans-serif, system-ui, sans-serif;
   color: #172033;

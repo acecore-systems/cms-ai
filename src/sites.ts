@@ -4,8 +4,12 @@ export type CommandSpec = {
 };
 
 export type SiteConfig = {
+  mergeAfterPagesPreview?: boolean;
+  automatedTranslationScope?: string;
+  translationHandoff?: { manifest: string; sourcePattern: string };
   branch: string;
   canonicalUrl: string;
+  cmsEditor?: { product: string; entry: string; configPath: string };
   defaultAccessAudiences: readonly string[];
   displayName: string;
   hostnames: readonly string[];
@@ -56,6 +60,12 @@ export const SITES = [
   {
     branch: "main",
     canonicalUrl: "https://cherry.acecore.net/",
+    mergeAfterPagesPreview: true,
+    cmsEditor: {
+      product: "Sveltia CMS",
+      entry: "/admin/",
+      configPath: "public/admin/config.yml",
+    },
     defaultAccessAudiences: [
       "4bb38bad64a6d2b8825d8f7428c9f4432641afaa65308e168e2499a9ae61b523",
     ],
@@ -85,6 +95,8 @@ export const SITES = [
       "acecore-net.pages.dev",
       "*.acecore-net.pages.dev",
     ],
+    automatedTranslationScope:
+      "Japanese blog articles and the registered Japanese JSON sources under src/i18n/source/ja/",
     id: "acecore-net",
     packageDirectory: ".",
     projectRoot: "",
@@ -104,6 +116,8 @@ export const SITES = [
       "acecore-systems.pages.dev",
       "*.acecore-systems.pages.dev",
     ],
+    automatedTranslationScope:
+      "Japanese Insights articles, existing translatable copy in registered site data, and the Japanese copy in src/i18n/ui.ts and src/i18n/contact-form.ts",
     id: "acecore-systems",
     packageDirectory: ".",
     projectRoot: "",
@@ -123,6 +137,12 @@ export const SITES = [
       "aceserver-portal.pages.dev",
       "*.aceserver-portal.pages.dev",
     ],
+    automatedTranslationScope:
+      "Japanese Stories, page JSON content, and site settings, navigation, and announcements",
+    translationHandoff: {
+      manifest: "src/i18n/pending-translations.json",
+      sourcePattern: String.raw`^src/content/(?:pages/[A-Za-z0-9._-]+\.json|site/(?:settings|navigation|announcements)\.json|stories/[A-Za-z0-9._-]+\.md)$`,
+    },
     id: "aceserver-portal",
     packageDirectory: ".",
     projectRoot: "",

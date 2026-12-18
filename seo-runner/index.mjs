@@ -6,7 +6,7 @@ import {
 import { hasPendingSeoRevision } from "../src/seo-translation-pending.ts";
 import { evidenceReferences, referenceUrl } from "../src/seo-evidence.ts";
 import { execFile } from "node:child_process";
-import { lstat, readFile, writeFile } from "node:fs/promises";
+import { appendFile, lstat, readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -20,6 +20,15 @@ import {
 } from "../src/seo-content.ts";
 
 const exec = promisify(execFile);
+const commitId = /^[a-f0-9]{40}$/;
+const batchPhases = new Set([
+  "plan",
+  "discovery",
+  "research",
+  "generation",
+  "review",
+  "publish",
+]);
 const uuid =
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
@@ -58,6 +67,7 @@ const diagnosticCodes = new Set([
   "seo_command_failed",
   "seo_deadline",
   "seo_rpc",
+  "seo_rpc_rejected",
   "seo_research",
   "seo_review",
   "seo_generation",
@@ -94,6 +104,7 @@ export class SeoRunner {
     this.now = options.now || Date.now;
     this.deadline = null;
     this.active = false;
+    this.batch = false;
     this.packageDirectory = null;
     this.validationCommands = [];
     this.stage = "setup";
@@ -139,28 +150,42 @@ export class SeoRunner {
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         signal: AbortSignal.timeout(
           Math.min(
-            this.reviewContinuation >= 2 &&
-              ["claim", "publish", "review", "review-reject"].includes(
-                operation,
-              )
-              ? operation === "review"
-                ? SEO_CONTINUATION_REVIEW_RPC_MS
-                : SEO_CONTINUATION_RPC_MS
-              : operation === "research" && this.editorialScope === 2
-                ? SEO_RESEARCH_RPC_MS
-                : (operation === "propose" && this.generationOutput === 2) ||
-                    (operation === "review" && this.editorialScope === 2)
-                  ? 510_000
-                  : ["propose", "research", "review"].includes(operation)
-                    ? 150_000
-                    : 30_000,
+            this.batch
+              ? 60_000
+              : this.reviewContinuation >= 2 &&
+                  ["claim", "publish", "review", "review-reject"].includes(
+                    operation,
+                  )
+                ? operation === "review"
+                  ? SEO_CONTINUATION_REVIEW_RPC_MS
+                  : SEO_CONTINUATION_RPC_MS
+                : operation === "research" && this.editorialScope === 2
+                  ? SEO_RESEARCH_RPC_MS
+                  : (operation === "propose" && this.generationOutput === 2) ||
+                      (operation === "review" && this.editorialScope === 2)
+                    ? 510_000
+                    : ["propose", "research", "review"].includes(operation)
+                      ? 150_000
+                      : 30_000,
             this.remaining(report),
           ),
         ),
       },
-    );
-    if (!response.ok) throw new Error("seo_rpc");
-    return response.json();
+    ).catch(() => {
+      throw new Error("seo_rpc");
+    });
+    if (!response.ok)
+      throw new Error(
+        this.batch &&
+          response.status >= 400 &&
+          response.status < 500 &&
+          response.status !== 429
+          ? "seo_rpc_rejected"
+          : "seo_rpc",
+      );
+    return response.json().catch(() => {
+      throw new Error("seo_rpc");
+    });
   }
   async command(command, args, options = {}) {
     const env = { ...this.env, CI: "true", GIT_TERMINAL_PROMPT: "0" };
@@ -214,12 +239,20 @@ export class SeoRunner {
         ...(body ? { body: JSON.stringify(body) } : {}),
         signal: AbortSignal.timeout(Math.min(30_000, this.remaining())),
       },
-    );
+    ).catch(() => {
+      throw new Error("seo_github_response");
+    });
     if (!response.ok) throw new Error("seo_github_response");
-    const text = await response.text();
+    const text = await response.text().catch(() => {
+      throw new Error("seo_github_response");
+    });
     if (text.length > 4 * 1024 * 1024)
       throw new Error("seo_github_response_size");
-    return JSON.parse(text);
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error("seo_github_response");
+    }
   }
   async pageAll(path) {
     const values = [];
@@ -233,10 +266,11 @@ export class SeoRunner {
     }
     throw new Error("seo_github_list_incomplete");
   }
-  async overlapping(paths) {
+  async overlapping(paths, ownedDraftNumber) {
     const prs = await this.pageAll("/pulls?state=open");
     for (const pr of prs) {
       if (!Number.isSafeInteger(pr.number)) throw new Error("seo_pull_request");
+      if (pr.number === ownedDraftNumber) continue;
       const files = await this.pageAll("/pulls/" + pr.number + "/files");
       if (
         files.some(
@@ -258,6 +292,124 @@ export class SeoRunner {
       throw new Error("seo_main_changed");
     return latest;
   }
+  batchPending(value) {
+    if (!this.batch || value.status !== "pending") return null;
+    if (
+      !batchPhases.has(value.phase) ||
+      !Number.isSafeInteger(value.nextPollAfter) ||
+      value.nextPollAfter <= 0
+    )
+      throw new Error("seo_rpc");
+    this.active = false;
+    return {
+      status: "pending",
+      phase: value.phase,
+      nextPollAfter: value.nextPollAfter,
+    };
+  }
+
+  async verifyBase(baseSha, publicationBase, paths) {
+    if (!commitId.test(baseSha)) throw new Error("seo_main_changed");
+    if (baseSha === publicationBase) return;
+    await this.command("git", [
+      "merge-base",
+      "--is-ancestor",
+      baseSha,
+      publicationBase,
+    ]);
+    const drift = await this.command("git", [
+      "diff",
+      "--name-only",
+      "-z",
+      baseSha,
+      publicationBase,
+      "--",
+      ...paths,
+    ]);
+    if (drift) throw new Error("seo_main_changed");
+  }
+
+  async existingDraft(branch) {
+    const owner = this.repository.split("/")[0];
+    const prs = await this.pageAll(
+      "/pulls?state=all&head=" + encodeURIComponent(owner + ":" + branch),
+    );
+    if (!prs.length) return null;
+    if (prs.length !== 1) throw new Error("seo_draft_confirmation");
+    this.assertDraft(prs[0], branch);
+    return prs[0];
+  }
+
+  assertDraft(pr, branch, baseSha, headSha) {
+    if (
+      pr.draft !== true ||
+      pr.state !== "open" ||
+      !Number.isSafeInteger(pr.number) ||
+      (baseSha !== undefined && pr.base?.sha !== baseSha) ||
+      pr.head?.ref !== branch ||
+      pr.html_url !==
+        "https://github.com/" + this.repository + "/pull/" + pr.number ||
+      (this.batch &&
+        (pr.base?.ref !== "main" ||
+          pr.base?.repo?.full_name !== this.repository ||
+          pr.head?.repo?.full_name !== this.repository ||
+          !commitId.test(pr.head?.sha) ||
+          (headSha !== undefined && pr.head.sha !== headSha)))
+    )
+      throw new Error("seo_draft_confirmation");
+  }
+
+  async matchingPublishedHead(branch, remote, publicationBase, stagedPaths) {
+    const match = /^([a-f0-9]{40})	refs\/heads\/(.+)$/.exec(remote.trim());
+    if (!match || match[2] !== branch)
+      throw new Error("seo_draft_confirmation");
+    const head = match[1];
+    await this.command("git", [
+      "fetch",
+      "--no-tags",
+      "origin",
+      "refs/heads/" + branch,
+    ]);
+    if (
+      (await this.command("git", ["rev-parse", "FETCH_HEAD"])).trim() !== head
+    )
+      throw new Error("seo_draft_confirmation");
+    const [commit, parent, ...extra] = (
+      await this.command("git", ["rev-list", "--parents", "-n", "1", head])
+    )
+      .trim()
+      .split(" ");
+    if (commit !== head || !commitId.test(parent) || extra.length)
+      throw new Error("seo_draft_confirmation");
+    await this.command("git", [
+      "merge-base",
+      "--is-ancestor",
+      parent,
+      publicationBase,
+    ]);
+    const changed = (
+      await this.command("git", ["diff", "--name-only", "-z", parent, head])
+    )
+      .split("\0")
+      .filter(Boolean);
+    if (
+      changed.length !== stagedPaths.length ||
+      changed.some((path) => !stagedPaths.includes(path))
+    )
+      throw new Error("seo_draft_confirmation");
+    const drift = await this.command("git", [
+      "diff",
+      "--name-only",
+      "-z",
+      "HEAD",
+      head,
+      "--",
+      ...stagedPaths,
+    ]);
+    if (drift) throw new Error("seo_draft_confirmation");
+    return head;
+  }
+
   async safePath(path) {
     if (
       typeof path !== "string" ||
@@ -456,7 +608,6 @@ export class SeoRunner {
       !job ||
       job.id !== this.jobId ||
       job.runId !== this.runId ||
-      job.status !== "inspecting" ||
       !Number.isSafeInteger(job.deadline) ||
       !spec ||
       spec.site.repository !== this.repository ||
@@ -464,6 +615,23 @@ export class SeoRunner {
       payload.policy?.repository !== this.repository
     )
       throw new Error("seo_job");
+    this.batch = payload.policy.batch === true;
+    if (this.batch && job.status === "draft_pr") return { status: "draft_pr" };
+    if (
+      job.status !== "inspecting" &&
+      !(
+        this.batch &&
+        [
+          "claiming",
+          "claimed",
+          "generating",
+          "generated",
+          "publishing",
+        ].includes(job.status)
+      )
+    )
+      throw new Error("seo_job");
+    const recoveringPublication = this.batch && job.status === "publishing";
     this.active = true;
     this.deadline = job.deadline;
     this.editorialScope = payload.policy?.editorialScope ?? 1;
@@ -480,14 +648,22 @@ export class SeoRunner {
     this.stage = "inspect";
     if ((await this.command("git", ["status", "--porcelain"])).trim())
       throw new Error("seo_dirty_checkout");
-    const baseSha = await this.latestMain();
-    if ((await this.command("git", ["rev-parse", "HEAD"])).trim() !== baseSha)
+    const publicationBase = await this.latestMain();
+    const baseSha = this.batch
+      ? (job.baseSha ?? this.env.GITHUB_SHA)
+      : publicationBase;
+    if (
+      (await this.command("git", ["rev-parse", "HEAD"])).trim() !==
+      publicationBase
+    )
       throw new Error("seo_stale_checkout");
     const tracked = (await this.command("git", ["ls-files", "-z"]))
       .split("\0")
       .filter(Boolean);
     const collected = await this.collect(candidate, tracked);
     if (!collected) {
+      if (this.batch && job.status !== "inspecting")
+        throw new Error("seo_main_changed");
       await this.request("skip", {});
       return { status: "skipped" };
     }
@@ -502,19 +678,38 @@ export class SeoRunner {
       ...(staging ? [staging.manifest] : []),
       ...(this.editorialScope !== 2 && spec.statePath ? [spec.statePath] : []),
     ];
-    if (await this.overlapping(allowed)) {
+    const branch = "codex/seo-" + this.jobId;
+    const existingPr = recoveringPublication
+      ? await this.existingDraft(branch)
+      : null;
+    if (this.batch)
+      await this.verifyBase(baseSha, publicationBase, [
+        ...new Set([
+          ...allowed,
+          ...originals.map((file) => file.path),
+          "AGENTS.md",
+          ...(spec.key === "wiki"
+            ? ["README.md", "poc/astro-sveltia/README.md"]
+            : []),
+        ]),
+      ]);
+    if (await this.overlapping(allowed, existingPr?.number)) {
+      if (this.batch && job.status !== "inspecting")
+        throw new Error("seo_pull_request_overlap");
       await this.request("skip", {});
       return { status: "skipped" };
     }
-    const branch = "codex/seo-" + this.jobId;
     const branches = await this.command("git", [
       "ls-remote",
       "--heads",
       "origin",
       "refs/heads/" + branch,
     ]);
-    if (branches.trim()) throw new Error("seo_branch_exists");
-    await this.latestMain(baseSha);
+    if (branches.trim() && !recoveringPublication)
+      throw new Error("seo_branch_exists");
+    if (existingPr && !branches.trim())
+      throw new Error("seo_draft_confirmation");
+    await this.latestMain(publicationBase);
     this.stage = "claim";
     const claim = await this.request("claim", {
       baseSha,
@@ -523,6 +718,8 @@ export class SeoRunner {
       ...(this.editorialScope === 2 ? { editorialScope: 2 } : {}),
       ...(this.generationOutput === 2 ? { generationOutput: 2 } : {}),
     });
+    const pendingClaim = this.batchPending(claim);
+    if (pendingClaim) return pendingClaim;
     if (claim.status === "skipped") return { status: "skipped" };
     if (
       claim.status !== "claimed" ||
@@ -552,13 +749,15 @@ export class SeoRunner {
     } else if (protocol === 2) {
       this.stage = "research";
       const result = await this.request("research", {});
+      const pendingResearch = this.batchPending(result);
+      if (pendingResearch) return pendingResearch;
       if (
         result.status === "research_insufficient" &&
         payload.policy.researchContract === 2
       ) {
         if (!/^[a-f0-9]{64}$/.test(result.offerSha256))
           throw new Error("seo_research");
-        await this.latestMain(baseSha);
+        await this.latestMain(publicationBase);
         const refs = await this.command("git", [
           "ls-remote",
           "--heads",
@@ -605,6 +804,8 @@ export class SeoRunner {
           ? { japanese: (await this.read(identity.source.path)).content }
           : {}),
       });
+      const pendingGeneration = this.batchPending(result);
+      if (pendingGeneration) return pendingGeneration;
       if (
         result.status !== "proposal_created" ||
         result.file?.path !== paths[step] ||
@@ -646,7 +847,7 @@ export class SeoRunner {
           "--source",
           identity.source.path,
           "--base-sha",
-          baseSha,
+          publicationBase,
         ],
         { cwd: this.workspace },
       );
@@ -669,13 +870,15 @@ export class SeoRunner {
         throw new Error("seo_validation_changed_source");
       reviewedHash = await this.requestHash(JSON.stringify(finalFiles));
       const result = await this.request("review", { files: finalFiles });
+      const pendingReview = this.batchPending(result);
+      if (pendingReview) return pendingReview;
       if (
         result.status === "review_failed" &&
         payload.policy.researchContract === 2
       ) {
         if (!/^[a-f0-9]{64}$/.test(result.offerSha256))
           throw new Error("seo_review");
-        await this.latestMain(baseSha);
+        await this.latestMain(publicationBase);
         const refs = await this.command("git", [
           "ls-remote",
           "--heads",
@@ -742,8 +945,8 @@ export class SeoRunner {
       paths.some((path) => !changed.includes(path))
     )
       throw new Error("seo_unexpected_diff");
-    await this.latestMain(baseSha);
-    if (await this.overlapping(allowed))
+    await this.latestMain(publicationBase);
+    if (await this.overlapping(allowed, existingPr?.number))
       throw new Error("seo_pull_request_overlap");
     const stagedPaths = [...new Set([...changed, ...untracked])];
     this.stage = "commit";
@@ -770,7 +973,7 @@ export class SeoRunner {
         "validate:blog-freshness",
         "--",
         "--base",
-        baseSha,
+        publicationBase,
         "--head",
         commitSha,
       ];
@@ -781,8 +984,8 @@ export class SeoRunner {
     this.stage = "publish";
     if ((await this.command("git", ["status", "--porcelain"])).trim())
       throw new Error("seo_validation_changed_source");
-    await this.latestMain(baseSha);
-    if (await this.overlapping(allowed))
+    await this.latestMain(publicationBase);
+    if (await this.overlapping(allowed, existingPr?.number))
       throw new Error("seo_pull_request_overlap");
     if (reviewedHash) {
       const committedFiles = [];
@@ -799,9 +1002,26 @@ export class SeoRunner {
     );
     if (permission.status !== "publishing") throw new Error("seo_publish");
     this.stage = "push";
-    await this.command("git", ["push", "origin", "HEAD:refs/heads/" + branch]);
-    await this.latestMain(baseSha);
-    if (await this.overlapping(allowed))
+    const publishedHead = this.batch
+      ? branches.trim()
+        ? await this.matchingPublishedHead(
+            branch,
+            branches,
+            publicationBase,
+            stagedPaths,
+          )
+        : (await this.command("git", ["rev-parse", "HEAD"])).trim()
+      : undefined;
+    if (this.batch && !commitId.test(publishedHead))
+      throw new Error("seo_draft_confirmation");
+    if (!branches.trim())
+      await this.command("git", [
+        "push",
+        "origin",
+        "HEAD:refs/heads/" + branch,
+      ]);
+    await this.latestMain(publicationBase);
+    if (await this.overlapping(allowed, existingPr?.number))
       throw new Error("seo_pull_request_overlap");
     const title = String(markdown(finalFiles[0].content).data.title)
       .replace(/[\r\n\u0000-\u001f]/g, " ")
@@ -861,7 +1081,12 @@ export class SeoRunner {
       "改訂後の正本SHA256: `" +
         (await this.requestHash(finalFiles[0].content)) +
         "`",
-      "基準main: `" + baseSha + "`",
+      ...(publicationBase === baseSha
+        ? ["基準main: `" + baseSha + "`"]
+        : [
+            "記事取得時の基準main: `" + baseSha + "`",
+            "Draft作成時の基準main: `" + publicationBase + "`",
+          ]),
       "run: `" + this.runId + "`",
       "",
       "## 確認",
@@ -881,23 +1106,17 @@ export class SeoRunner {
         : "SEO予算は全言語共通で1回1 USD・月5 USD以内です。自動マージは行いません。",
     ].join("\n");
     this.stage = "draft_pr";
-    const pr = await this.github("/pulls", "POST", {
-      base: "main",
-      head: branch,
-      draft: true,
-      title: "SEO: " + title,
-      body,
-    });
-    if (
-      pr.draft !== true ||
-      pr.state !== "open" ||
-      !Number.isSafeInteger(pr.number) ||
-      pr.base?.sha !== baseSha ||
-      pr.head?.ref !== branch ||
-      pr.html_url !==
-        "https://github.com/" + this.repository + "/pull/" + pr.number
-    )
-      throw new Error("seo_draft_confirmation");
+    const pr =
+      existingPr ??
+      (this.batch ? await this.existingDraft(branch) : null) ??
+      (await this.github("/pulls", "POST", {
+        base: "main",
+        head: branch,
+        draft: true,
+        title: "SEO: " + title,
+        body,
+      }));
+    this.assertDraft(pr, branch, publicationBase, publishedHead);
     this.stage = "finish";
     const complete = await this.request("finish", { prUrl: pr.html_url }, true);
     if (complete.status !== "draft_pr")
@@ -914,6 +1133,31 @@ export class SeoRunner {
     } catch (error) {
       // Only exact allowlisted values may reach Actions output. Snapshot before
       // the callback so a reporting failure cannot replace the original stage.
+      if (this.batch && error instanceof Error) {
+        const phase =
+          error.message === "seo_rpc"
+            ? {
+                claim: "plan",
+                research: "research",
+                propose: "generation",
+                review: "review",
+              }[this.stage]
+            : undefined;
+        const retryPublication =
+          ["publish", "push", "draft_pr", "finish"].includes(this.stage) &&
+          [
+            "seo_rpc",
+            "seo_github_response",
+            "seo_command_failed",
+            "seo_completion_unknown",
+          ].includes(error.message);
+        if (phase || retryPublication)
+          return {
+            status: "pending",
+            phase: phase || "publish",
+            nextPollAfter: this.now() + 60_000,
+          };
+      }
       const diagnostic = {
         stage: diagnosticStages.has(this.stage) ? this.stage : "unknown",
         code:
@@ -938,6 +1182,20 @@ if (
   resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
   const result = await new SeoRunner().executeJob();
+  if (process.env.GITHUB_OUTPUT) {
+    await appendFile(
+      process.env.GITHUB_OUTPUT,
+      [
+        "status=" + result.status,
+        ...(result.status === "pending"
+          ? ["phase=" + result.phase, "next-poll-after=" + result.nextPollAfter]
+          : []),
+        ...(result.status === "draft_pr" && result.prUrl
+          ? ["pr-url=" + result.prUrl]
+          : []),
+      ].join("\n") + "\n",
+    );
+  }
   console.log(JSON.stringify(result));
   if (result.status === "unresolved") process.exitCode = 1;
 }

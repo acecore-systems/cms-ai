@@ -6,21 +6,21 @@ AcecoreのSveltia CMS採用サイトで共用する、会話型CMS AI基盤で�
 
 ## 方針
 
-- `CMS_AI_MODEL` は `muse-ember-1.0` です。Meta Model APIでテキストと参考画像から会話回答・編集案を生成します。モデル自動切替やschemaを外した再送はしません。
+- 会話回答・編集案のモデルは Acecore AI 共通レジストリから配布される `config/ai-models.generated.json` の `cms.editor` で選びます。生成ファイルを更新するときは共通レジストリで再生成します。Meta Responses API の Muse Ember 1.1 / max でテキストと参考画像から会話回答・編集案を生成します。モデル自動切替やschemaを外した再送はしません。
 - 拒否・出力上限・不正形式は変更案として受理しません。応答検証の失敗には固定値の診断だけを使い、会話・ソース・画像・応答本文・推論過程をログに記録しません。
-- CMSでは `minimal` / `low` / `medium` / `high` / `xhigh` / `max` の推論深度を選択できます。相談専用権限の新規会話は `low`、編集権限は `medium` を初期値とし、深い編集には `max` を選べます。
-- 新規SEO jobの文章判断・生成・校閲はMuse、調査・検索は既存Luna hosted searchを使います。旧v2 DeepSeekとv3 Haikuの再開は送信・予約前に停止し、過去の証跡・予約を保持します。詳細は[SEO Muse移行記録](docs/seo-muse-migration.md)を参照してください。
+- CMSの会話回答と編集案は権限にかかわらず Muse Ember 1.1 の推論強度 `max` を使います。旧パネルからの推論強度指定も無視します。
+- 週次SEOのBatch経路は記事の生成・校閲に共通設定の GPT-6.2 Sol / medium、検索に `parallel-free` を使います。v5で受付済みのジョブは保存済みのMuse契約に従います。[週次SEOの記事処理](docs/seo-batch.md)・[v5の検索と証拠](docs/seo-parallel-v5.md)
 - 質問、相談、修正依頼は同じ会話で扱い、対象URLの入力は求めません。
 - 会話にPNG・JPEG・WebPを1回4枚、各2MiBまで添付・貼り付けできます。画像のみの送信も可能です。画像生成は行いません。
 - 添付は非公開R2へ保存し、Access・サイト権限・会話所有者の検証後にだけ配信します。GitHub Actionsや公開リポジトリへ画像データを渡しません。
 - 画像履歴は直近12ターン（文章24,000文字）の範囲内で、現在の添付を優先して合計16MiBまでモデルへ渡します。上限で省略された画像は再添付してください。画像は会話とともに保存され、自動削除はありません。
 - 権限は`chat`、`editor`、`admin`の3段階です。
-- AIはPRを作成しますが、自動マージしません。
+- AIは変更案のPRを作成します。Cherryでは編集権限で依頼した変更を、runnerの検証と対象コミットのPagesプレビュー成功後に自動マージします。他のサイトは手動でマージします。
 - 各サイトのCMS保存認証と、CMS AIの認証・runner認証を分離します。
 
 ## 構成
 
-- `src/`: Cloudflare Worker。Access JWT検証、D1会話・権限、Workers AI、GitHub workflow起動を担当します。
+- `src/`: Cloudflare Worker。Access JWT検証、D1会話・権限、モデルAPI呼び出し、GitHub workflow起動を担当します。
 - `migrations/`: 共通D1のschemaです。
 - `runner/`: 各サイトのGitHub Actionsから呼び出す共通Actionです。AI生成コードの依存関係インストール・テスト・ビルドは、GitHub/OIDC資格情報を渡さない一時Docker workspaceだけで実行します。
 - `client/`: 各Sveltia CMSへvendorする会話UIです。
@@ -37,7 +37,7 @@ npm run format:check
 npm run deploy:dry-run
 ```
 
-CMSの実モデル確認にはWorkers AIのremote bindingと有料アクセス、SEOにはOpenAI側の課金設定が必要です。通常の単体テストではfixtureを使います。文章・変更内容は生成APIが一度の推論で返し、権限・許可パス・PR承認はアプリケーションで検証します。
+CMSの会話・編集で実際にモデルを呼び出すには、OpenAI APIの認証と課金設定が必要です。通常の単体テストではfixtureを使います。文章・変更内容は生成APIが一度の推論で返し、権限・許可パス・PR承認はアプリケーションで検証します。
 
 合成参考画像には`tests/fixtures/reference-red.png`（64×64の赤色RGB PNG）を使います。画像のCRC・終端・全画素は`tests/reference-image.test.ts`で検証します。実モデルの画像理解の確認結果と、JSON・編集内容の検証結果は区別します。
 

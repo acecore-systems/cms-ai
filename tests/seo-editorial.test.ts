@@ -1,8 +1,9 @@
+import selection from "../config/ai-models.generated.json";
 import { musePayload } from "../src/seo-muse.ts";
 import { verifyParallelResearch } from "../src/seo-parallel-flow.ts";
 import { expandSharedText } from "../src/seo-input-text.ts";
 import { SeoRunner } from "../seo-runner/index.mjs";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { SeoBudget } from "../src/seo-budget.ts";
 import { deepseekPayload, SEO_DEEPSEEK } from "../src/seo-deepseek.ts";
@@ -121,6 +122,10 @@ beforeEach(async () => {
     "0047_seo_muse_models.sql",
     "0048_seo_parallel_models.sql",
     "0049_seo_muse_effort.sql",
+    "0051_seo_v5_registry_routes.sql",
+    "0052_seo_v6_runs.sql",
+    "0053_seo_batch_receipts.sql",
+    "0054_seo_ember_11.sql",
   ])
     sql.exec(
       readFileSync(
@@ -149,7 +154,6 @@ beforeEach(async () => {
   env = {
     SEO_EDITORIAL_ENABLED: "true",
     SEO_GENERATION_ENABLED: "true",
-    CMS_AI_MODEL: "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
     SEO_AI_MODEL: "gpt-6-luna",
     SEO_SEARCH_PROVIDER: "luna-legacy",
     CMS_AI_DB: {
@@ -256,11 +260,12 @@ beforeEach(async () => {
       const path = JSON.parse(
         /変更は次の許可pathだけ: (\[[^\n]*\])/.exec(job.instruction)![1],
       )[0];
+      const museModel = ["muse-ember-1.0", "muse-ember-1.1"].includes(
+        seoProvider?.model,
+      );
       await beforeRequest(
-        seoProvider?.model === "muse-ember-1.0"
-          ? "muse-ember-1.0"
-          : "gpt-6-luna",
-        seoProvider?.model === "muse-ember-1.0"
+        museModel ? seoProvider.model : "gpt-6-luna",
+        museModel
           ? musePayload(
               {
                 ...buildTextInferencePayload(_site, job, context),
@@ -270,6 +275,7 @@ beforeEach(async () => {
               },
               false,
               seoProvider?.reasoningEffort,
+              seoProvider.model,
             )
           : {
               max_completion_tokens: 12000,
@@ -349,6 +355,457 @@ async function claimed() {
   ).toBe("claimed");
   return jobId;
 }
+
+it("recovers v6 admission after the run commits and schedules an unrecorded poll immediately", async () => {
+  japaneseOnly = true;
+  env.SEO_RESEARCH_ENABLED = "true";
+  env.SEO_SEARCH_PROVIDER = "parallel-free";
+  env.SEO_AI_MODEL = "registry";
+  env.OPENAI_API_KEY_STORE = { get: async () => "fixture-batch-key" };
+  const deadline = now + 14 * 86_400_000;
+  const underlying = env.CMS_AI_DB.batch.bind(env.CMS_AI_DB);
+  // Stop after run admission commits but before the first job can be assigned.
+  const interrupted = vi
+    .spyOn(env.CMS_AI_DB, "batch")
+    .mockImplementationOnce(underlying)
+    .mockRejectedValueOnce(new Error("fixture: worker stopped"));
+  await expect(
+    startEditorial(
+      env,
+      {
+        runId,
+        deadline,
+        candidates: [candidate],
+        executionMode: "provider_batch",
+      },
+      { version: 1, rootRunId: runId, ordinal: 1, previousReceiptSha256: null },
+    ),
+  ).resolves.toEqual({ status: "unresolved" });
+  interrupted.mockRestore();
+  expect(await runRow(env, runId)).toMatchObject({
+    status: "pending",
+    job_id: null,
+  });
+  expect(mocks.dispatch).not.toHaveBeenCalled();
+
+  const restored = await Promise.all([
+    editorialStatus(env, { runId }),
+    editorialStatus(env, { runId }),
+  ]);
+  const jobId = (await runRow(env, runId))!.job_id!;
+  expect(restored).toEqual([
+    {
+      status: "pending",
+      batch: true,
+      jobId,
+      githubRunId: null,
+      nextPollAfter: 0,
+    },
+    {
+      status: "pending",
+      batch: true,
+      jobId,
+      githubRunId: null,
+      nextPollAfter: 0,
+    },
+  ]);
+  expect(mocks.dispatch).toHaveBeenCalledTimes(1);
+  await editorialStatus(env, { runId });
+  expect(mocks.dispatch).toHaveBeenCalledTimes(1);
+});
+
+it("resumes the same weekly runner through all five Sol Batch stages and creates one Japanese Draft", async () => {
+  now = Date.parse("2026-11-02T00:00:00Z");
+  clock.mockImplementation(() => now);
+  japaneseOnly = true;
+  env.SEO_RESEARCH_ENABLED = "true";
+  env.SEO_SEARCH_PROVIDER = "parallel-free";
+  env.SEO_AI_MODEL = "registry";
+  env.OPENAI_API_KEY_STORE = { get: async () => "fixture-batch-key" };
+  const weekly = "weekly-2026-11-02";
+  const spec = seoSite("wiki")!;
+  const repository = spec.site.repository;
+  const target = {
+    site: "wiki",
+    url: "https://asv-wiki.acecore.net/article/example/",
+    reason: "既存本文の改善",
+  };
+  const path = "poc/astro-sveltia/src/content/wiki/example.md";
+  const original = files[0].content;
+  const reference = "https://geysermc.org/wiki/geyser/";
+  const excerpt = "Primary source supporting the original article statement.";
+  const deadline = now + 14 * 86_400_000;
+  const newJob = await startEditorial(
+    env,
+    {
+      runId: weekly,
+      deadline,
+      candidates: [target],
+      executionMode: "provider_batch",
+    },
+    { version: 1, rootRunId: weekly, ordinal: 1, previousReceiptSha256: null },
+  );
+  expect(newJob.status).toBe("started");
+  const jobId = newJob.jobId!;
+  const publishHead = "b".repeat(40);
+  const branch = "codex/seo-" + jobId;
+  const prUrl = "https://github.com/" + repository + "/pull/999";
+  const uploads = new Map<string, any>();
+  const batches = new Map<string, any>();
+  const requestedPhases: string[] = [];
+  let parallelSearches = 0;
+  let sourceReads = 0;
+  let responseLost = false;
+  let listReads = 0;
+  let pushes = 0;
+  let drafts = 0;
+  const fetcher = vi.fn(async (url: string, options?: RequestInit) => {
+    if (url === "https://api.openai.com/v1/files") {
+      const data = options?.body as FormData;
+      const line = JSON.parse(await (data.get("file") as Blob).text());
+      expect(data.get("purpose")).toBe("batch");
+      expect(line).toMatchObject({
+        method: "POST",
+        url: "/v1/responses",
+        body: {
+          model: "gpt-6.2-sol",
+          reasoning: { effort: "medium" },
+          store: false,
+        },
+      });
+      expect(line.body.tools).toBeUndefined();
+      const id = "file-input" + (uploads.size + 1);
+      uploads.set(id, line);
+      return Response.json({ id, purpose: "batch" });
+    }
+    if (
+      url === "https://api.openai.com/v1/batches" &&
+      options?.method === "POST"
+    ) {
+      const request = JSON.parse(String(options.body));
+      const input = uploads.get(request.input_file_id);
+      expect(input.custom_id).toBe(request.metadata.seo_call);
+      expect(request).toMatchObject({
+        completion_window: "24h",
+        endpoint: "/v1/responses",
+      });
+      const id = "batch_" + (batches.size + 1);
+      const result = { ...request, id };
+      batches.set(id, { result, input, polls: 0 });
+      requestedPhases.push(input.body.text.format.name);
+      if (!responseLost) {
+        responseLost = true;
+        throw new Error("simulated lost create response");
+      }
+      return Response.json(result);
+    }
+    if (url.startsWith("https://api.openai.com/v1/batches?")) {
+      listReads++;
+      return Response.json({
+        data: [...batches.values()].map((batch) => batch.result),
+        has_more: false,
+      });
+    }
+    if (url.startsWith("https://api.openai.com/v1/batches/")) {
+      const id = url.split("/").at(-1)!;
+      const batch = batches.get(id)!;
+      return Response.json(
+        batch.polls++ === 0
+          ? { ...batch.result, status: "in_progress" }
+          : {
+              ...batch.result,
+              status: "completed",
+              output_file_id: "file-output" + id.slice(6),
+              request_counts: { total: 1, completed: 1, failed: 0 },
+            },
+      );
+    }
+    if (
+      /^https:\/\/api\.openai\.com\/v1\/files\/file-output\d+\/content$/u.test(
+        url,
+      )
+    ) {
+      const id = "batch_" + /file-output(\d+)/u.exec(url)![1];
+      const { input: line } = batches.get(id)!;
+      const phase = line.body.text.format.name;
+      const input =
+        phase === "seo_generation" ? null : JSON.parse(line.body.input);
+      const value =
+        phase === "seo_plan"
+          ? {
+              verdict: "ready",
+              claimId: input.claims[0].id,
+              targetQuote: input.claims[0].contextParts.find(
+                (part: any) => part.selectable,
+              ).quote,
+              conditions: [
+                input.claims[0].contextParts.find(
+                  (part: any) => part.selectable,
+                ).quote,
+              ],
+              anchors: ["Original"],
+              queries: ["Original article guide"],
+            }
+          : phase === "seo_discovery"
+            ? {
+                verdict: "selected",
+                selectedUrl: reference,
+                reason: "Official documentation",
+              }
+            : phase === "seo_research"
+              ? {
+                  verdict: "verified",
+                  assessment: "supports",
+                  claimId: input.plan.claimId,
+                  url: reference,
+                  title: "Guide",
+                  excerpt,
+                }
+              : phase === "seo_generation"
+                ? {
+                    changes: [
+                      {
+                        path,
+                        content:
+                          original
+                            .replace(
+                              /^(date|author|image|lastUpdated):.*\n/gm,
+                              "",
+                            )
+                            .replaceAll("Original", "Revised") +
+                          "\n[Reference](" +
+                          reference +
+                          ")\n",
+                        reason: "copy",
+                      },
+                    ],
+                    clarification: "",
+                    summary: "改訂案",
+                  }
+                : {
+                    verdict: "pass",
+                    files: input.files.map((file: any) => ({
+                      path: file.path,
+                      meaningPreserved: true,
+                      naturalLanguage: true,
+                      referencesSupported: true,
+                      issues: [],
+                      ...(input.reviewScope === 2
+                        ? { baselineIssues: [] }
+                        : {}),
+                    })),
+                  };
+      return new Response(
+        JSON.stringify({
+          custom_id: line.custom_id,
+          response: {
+            status_code: 200,
+            body: {
+              id: "resp_fixture",
+              model: "gpt-6.2-sol",
+              status: "completed",
+              usage: { input_tokens: 1000, output_tokens: 200 },
+              output: [
+                {
+                  type: "message",
+                  status: "completed",
+                  role: "assistant",
+                  content: [
+                    { type: "output_text", text: JSON.stringify(value) },
+                  ],
+                },
+              ],
+            },
+          },
+        }) + "\n",
+      );
+    }
+    if (url === "https://search.parallel.ai/mcp") {
+      const request = JSON.parse(String(options?.body));
+      if (request.method === "initialize")
+        return Response.json(
+          { jsonrpc: "2.0", id: 1, result: {} },
+          { headers: { "mcp-session-id": "test-session" } },
+        );
+      if (request.method === "notifications/initialized")
+        return new Response(null, { status: 202 });
+      parallelSearches++;
+      return Response.json({
+        jsonrpc: "2.0",
+        id: 2,
+        result: {
+          structuredContent: {
+            search_id: "search_fixture",
+            session_id: request.params.arguments.session_id,
+            warnings: null,
+            results: [
+              {
+                url: reference,
+                title: "Guide",
+                excerpts: ["Original article guide"],
+              },
+            ],
+          },
+        },
+      });
+    }
+    if (url === reference) {
+      sourceReads++;
+      return new Response("<html><main><p>" + excerpt + "</p></main></html>", {
+        headers: { "content-type": "text/html" },
+      });
+    }
+    throw Error("unexpected endpoint: " + url);
+  });
+  vi.stubGlobal("fetch", fetcher);
+  const cache = join(process.cwd(), "node_modules", ".cache");
+  await mkdir(cache, { recursive: true });
+  const workspace = await mkdtemp(join(cache, "seo-batch-runner-"));
+  try {
+    await mkdir(join(workspace, path, ".."), { recursive: true });
+    const guides = ["AGENTS.md", "README.md", "poc/astro-sveltia/README.md"];
+    for (const guide of guides)
+      await writeFile(join(workspace, guide), "# Fixture guide");
+    const phases: string[] = [];
+    let result;
+    for (let attempt = 1; attempt <= 24; attempt++) {
+      // The workflow identity/claim snapshot stays fixed while unrelated site changes land.
+      const publicationBase = attempt === 1 ? baseSha : "c".repeat(40);
+      mocks.identity = {
+        site: spec.site,
+        repository,
+        workflowSha: baseSha,
+        runId: "100",
+        runAttempt: attempt,
+      };
+      await writeFile(join(workspace, path), original);
+      const runner = new SeoRunner({
+        workspace,
+        now: () => now,
+        env: {
+          SEO_RUN_ID: weekly,
+          SEO_JOB_ID: jobId,
+          GITHUB_REPOSITORY: repository,
+          GITHUB_SHA: baseSha,
+          GITHUB_TOKEN: "fixture",
+          ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.example.test/",
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: "fixture",
+        },
+        execute: async (command: string, args: string[]) => {
+          if (command === "git" && args[0] === "push") pushes++;
+          return {
+            stdout:
+              command !== "git"
+                ? ""
+                : args[0] === "rev-parse"
+                  ? args[1] === "HEAD" && runner.stage === "push"
+                    ? publishHead
+                    : publicationBase
+                  : args[0] === "ls-files" && args[1] === "-z"
+                    ? [path, ...guides].join("\0") + "\0"
+                    : args[0] === "diff" &&
+                        args[1] === "--name-only" &&
+                        args[3] !== baseSha
+                      ? path + "\0"
+                      : "",
+          };
+        },
+        fetch: async (url: string | URL, opts: RequestInit) => {
+          if (new URL(url).hostname === "token.example.test")
+            return Response.json({ value: "fixture" });
+          return handleSeoRunnerRequest(new Request(url, opts), env);
+        },
+      });
+      vi.spyOn(runner, "github").mockImplementation(async (_path, method) => {
+        if (method !== "POST") return [];
+        drafts++;
+        expect(await readFile(join(workspace, path), "utf8")).toContain(
+          reference,
+        );
+        return {
+          draft: true,
+          state: "open",
+          number: 999,
+          html_url: prUrl,
+          base: {
+            sha: publicationBase,
+            ref: "main",
+            repo: { full_name: repository },
+          },
+          head: {
+            sha: publishHead,
+            ref: branch,
+            repo: { full_name: repository },
+          },
+        };
+      });
+      result = await runner.executeJob();
+      if (result.status !== "pending") break;
+      phases.push(result.phase);
+      now = Math.max(
+        result.nextPollAfter,
+        now + (attempt === 1 ? 86_400_000 : 60_000),
+      );
+    }
+    const failure = [...objects.entries()].filter(([key]) =>
+      key.endsWith("/failure.json"),
+    );
+    expect(
+      result,
+      JSON.stringify({
+        failure,
+        phases,
+        requestedPhases,
+        fetches: fetcher.mock.calls.map(([url]) => url),
+        checks: sql
+          .prepare("SELECT phase,status FROM seo_editorial_checks")
+          .all(),
+        receipts: sql.prepare("SELECT status FROM seo_batch_receipts").all(),
+      }),
+    ).toEqual({
+      status: "draft_pr",
+      prUrl,
+    });
+    expect(phases).toEqual(
+      expect.arrayContaining([
+        "plan",
+        "discovery",
+        "research",
+        "generation",
+        "review",
+      ]),
+    );
+    expect(requestedPhases).toEqual([
+      "seo_plan",
+      "seo_discovery",
+      "seo_research",
+      "seo_generation",
+      "seo_review",
+    ]);
+    expect(listReads).toBe(1);
+    expect(uploads.size).toBe(5);
+    expect(batches.size).toBe(5);
+    expect(parallelSearches).toBe(1);
+    expect(sourceReads).toBe(1);
+    expect(pushes).toBe(1);
+    expect(drafts).toBe(1);
+    expect(mocks.infer).not.toHaveBeenCalled();
+    expect((await editorialStatus(env, { runId: weekly })).status).toBe(
+      "draft_pr",
+    );
+    expect(
+      sql
+        .prepare(
+          "SELECT status,count(*) AS n FROM seo_batch_receipts GROUP BY status",
+        )
+        .all(),
+    ).toEqual([{ status: "complete", n: 5 }]);
+  } finally {
+    if (!workspace.startsWith(join(cache, "seo-batch-runner-")))
+      throw Error("fixture cleanup boundary");
+    await rm(workspace, { recursive: true, force: true });
+  }
+}, 30_000);
 
 describe("SEO durable editorial boundary", () => {
   it.each(["valid", "foreign", "abbreviated"])(
@@ -439,6 +896,7 @@ describe("SEO durable editorial boundary", () => {
     "wiki-pass",
     "muse-wiki-pass",
     "parallel-wiki-pass",
+    "parallel-registry-wiki-pass",
     "wiki-valid",
     "wiki-lost-callback",
     "wiki-missing-manifest",
@@ -462,13 +920,19 @@ describe("SEO durable editorial boundary", () => {
       files = files.slice(0, 1);
     }
     if (japaneseOnly && variant === "pass") variant = "wiki-pass";
-    const parallel = variant === "parallel-wiki-pass";
+    const parallel =
+      variant === "parallel-wiki-pass" ||
+      variant === "parallel-registry-wiki-pass";
+    const registry = variant === "parallel-registry-wiki-pass";
     const muse = variant === "muse-wiki-pass" || parallel;
     if (muse) {
       variant = "wiki-pass";
       deepseekProfile = true;
       env.SEO_AI_MODEL = "muse-ember-1.0";
-      if (parallel) env.SEO_SEARCH_PROVIDER = "parallel-free";
+      if (parallel) {
+        env.SEO_SEARCH_PROVIDER = "parallel-free";
+        env.SEO_AI_MODEL = registry ? "registry" : "old-worker-variable";
+      }
       env.META_API_KEY_STORE = { get: async () => "fixture" };
       now = Date.parse("2026-11-03T01:00:00Z");
       clock.mockReturnValue(now);
@@ -547,7 +1011,7 @@ describe("SEO durable editorial boundary", () => {
           { headers: { "content-type": "text/html" } },
         );
       const payload = JSON.parse(options.body);
-      const meta = payload.model === "muse-ember-1.0";
+      const meta = ["muse-ember-1.0", "muse-ember-1.1"].includes(payload.model);
       const input = JSON.parse(
         meta ? payload.messages[1].content : payload.input,
       );
@@ -632,7 +1096,7 @@ describe("SEO durable editorial boundary", () => {
         return new Response(
           JSON.stringify({
             id: "chatcmpl-fixture",
-            model: "muse-ember-1.0",
+            model: payload.model,
             usage: { prompt_tokens: 1000, completion_tokens: 200 },
             choices: [
               {
@@ -757,7 +1221,38 @@ describe("SEO durable editorial boundary", () => {
         ).status,
       ).toBe("claimed");
     } else jobId = await claimed();
-    const researchResult = await request(jobId, "research", {});
+    const editorialModel = selection.features["seo.editorial"];
+    const originalModel = editorialModel.api_model_id;
+    if (parallel) {
+      const saved = sql
+        .prepare(
+          "SELECT r.policy_revision,r.provider_model,m.text_model AS job_contract FROM seo_v5_registry_routes r JOIN seo_editorial_jobs j ON j.run_id=r.run_id JOIN seo_v5_job_models m ON m.job_id=j.id WHERE j.id=?",
+        )
+        .get(jobId);
+      expect(saved).toEqual({
+        policy_revision: selection.policy_revision,
+        provider_model: originalModel,
+        job_contract: "muse-ember-1.0",
+      });
+      expect(() =>
+        sql
+          .prepare(
+            "UPDATE seo_v5_registry_routes SET policy_revision='2026-11-26.1'",
+          )
+          .run(),
+      ).toThrow(/seo_v5_registry_route_immutable/);
+      expect(() =>
+        sql.prepare("DELETE FROM seo_v5_registry_routes").run(),
+      ).toThrow(/seo_v5_registry_route_immutable/);
+      editorialModel.api_model_id = "fixture-unsupported-after-admission";
+    }
+    const researchResult = await (async () => {
+      try {
+        return await request(jobId, "research", {});
+      } finally {
+        editorialModel.api_model_id = originalModel;
+      }
+    })();
     expect(
       researchResult.status,
       JSON.stringify(
@@ -832,7 +1327,9 @@ describe("SEO durable editorial boundary", () => {
         expect(modelCalls).toHaveLength(5);
         expect(
           modelCalls
-            .filter((c) => c.model === "muse-ember-1.0")
+            .filter(
+              (c) => c.model === (parallel ? originalModel : "muse-ember-1.0"),
+            )
             .map((c) => c.phase),
         ).toEqual(
           parallel
@@ -1623,6 +2120,7 @@ describe("SEO durable editorial boundary", () => {
         await rm(workspace, { recursive: true, force: true });
       }
     },
+    30_000,
   );
   it("keeps new research disabled by default and restricts the canary to its exact editorial ID", async () => {
     env.SEO_RESEARCH_CANARY_RUN_ID =
@@ -3630,4 +4128,23 @@ it("keeps an existing v3 job readable and rejects every runner mutation without 
   );
   expect(fetcher).not.toHaveBeenCalled();
   expect(mocks.infer).not.toHaveBeenCalled();
+});
+
+it("fails closed before persisting or dispatching a new SEO run with an unsupported selection", async () => {
+  env.SEO_SEARCH_PROVIDER = "parallel-free";
+  const editorialModel = selection.features["seo.editorial"];
+  const originalModel = editorialModel.api_model_id;
+  try {
+    editorialModel.api_model_id = "fixture-unsupported-model";
+    expect(await start([candidate])).toEqual({ status: "unresolved" });
+    expect(
+      sql.prepare("SELECT COUNT(*) n FROM seo_editorial_runs").get()?.n,
+    ).toBe(0);
+    expect(
+      sql.prepare("SELECT COUNT(*) n FROM seo_budget_calls").get()?.n,
+    ).toBe(0);
+    expect(mocks.workflow).not.toHaveBeenCalled();
+  } finally {
+    editorialModel.api_model_id = originalModel;
+  }
 });

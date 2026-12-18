@@ -73,18 +73,6 @@ export function parseRole(value: unknown): Role {
   throw new HttpError(400, "権限を確認してください。");
 }
 
-export function parseReasoningEffort(value: unknown): ReasoningEffort {
-  const normalized = String(value || "").trim();
-
-  if (!normalized) return "medium";
-
-  if ((REASONING_EFFORTS as readonly string[]).includes(normalized)) {
-    return normalized as ReasoningEffort;
-  }
-
-  throw new HttpError(400, "AIの考える深さを選択してください。");
-}
-
 export function canEdit(role: Role) {
   return role === "editor" || role === "admin";
 }

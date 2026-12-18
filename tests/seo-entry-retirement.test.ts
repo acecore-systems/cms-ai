@@ -20,6 +20,8 @@ it("normal Worker and service entrypoints stop legacy Luna while history remains
             contents: `
         export async function handleSeoRunnerRequest(){return Response.json({status:'history-readable'})}
         export async function startEditorial(){throw Error('must not dispatch')}
+        export async function resumeEditorialAttempt(){throw Error('must not resume')}
+        export function seoBatchCapability(){return {executionMode:'provider_batch',enabled:false}}
         export async function startReviewContinuation(){throw Error('must not dispatch')}
         export async function fallbackReport(){return {}}
         export async function editorialStatus(){return {}}

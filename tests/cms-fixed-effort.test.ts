@@ -2,9 +2,10 @@ import { readFileSync } from "node:fs";
 import { afterEach, expect, it, vi } from "vitest";
 import { getJob } from "../src/db.ts";
 import type { AppEnv } from "../src/env.ts";
-import { runInference } from "../src/inference.ts";
+import selection from "../config/ai-models.generated.json";
+import { handleRunnerRequest } from "../src/runner.ts";
 import { getSiteById } from "../src/sites.ts";
-import { handleUserRequest, readMessageInput } from "../src/user.ts";
+import { handleUserRequest } from "../src/user.ts";
 
 vi.mock("../src/auth.ts", () => ({
   authenticateSiteRequest: async () => ({
@@ -13,11 +14,15 @@ vi.mock("../src/auth.ts", () => ({
     membership: { role: "editor" },
   }),
 }));
+vi.mock("../src/oidc.ts", () => ({
+  authenticateRunner: async () => ({ site: getSiteById("homepage-hatt") }),
+}));
+
 vi.mock("../src/github.ts", () => ({ dispatchCmsAiJob: async () => {} }));
 
 afterEach(() => vi.unstubAllGlobals());
 
-it("additive D1 migration preserves old jobs and carries each new effort from message to provider", async () => {
+it("preserves historical effort and sends all new CMS jobs with the registry max setting", async () => {
   const m = await import("miniflare");
   const options = {
     modules: true,
@@ -30,6 +35,8 @@ it("additive D1 migration preserves old jobs and carries each new effort from me
       ? (m as any).convertV4MiniflareOptions(options)
       : options,
   );
+  const policy = selection.features["cms.editor"];
+  const catalogModel = policy.api_model_id;
   try {
     const db = await mf.getD1Database("DB");
     for (const name of [
@@ -92,19 +99,25 @@ it("additive D1 migration preserves old jobs and carries each new effort from me
           .all()
       ).results,
     ).toEqual(indexes);
-    const fetcher = vi.fn(async (_url: string, init: RequestInit) =>
+    const fetcher = vi.fn(async (_url: string, _init: RequestInit) =>
       Response.json({
-        model: "muse-ember-1.0",
-        choices: [
+        model: catalogModel,
+        status: "completed",
+        output: [
           {
-            finish_reason: "stop",
-            message: {
-              content: JSON.stringify({
-                summary: "ok",
-                clarification: "",
-                changes: [],
-              }),
-            },
+            type: "message",
+            role: "assistant",
+            status: "completed",
+            content: [
+              {
+                type: "output_text",
+                text: JSON.stringify({
+                  summary: "ok",
+                  clarification: "",
+                  changes: [],
+                }),
+              },
+            ],
           },
         ],
       }),
@@ -112,11 +125,9 @@ it("additive D1 migration preserves old jobs and carries each new effort from me
     vi.stubGlobal("fetch", fetcher);
     const env = {
       CMS_AI_DB: db,
-      CMS_AI_MODEL: "muse-ember-1.0",
       META_API_KEY_STORE: { get: async () => "fixture" },
     } as unknown as AppEnv;
-    const site = getSiteById("homepage-hatt")!;
-    for (const effort of ["minimal", "low", "medium", "high", "xhigh", "max"]) {
+    for (const effort of [undefined, "low"]) {
       const response = await handleUserRequest(
         new Request("https://example.test/admin/api/ai/jobs", {
           method: "POST",
@@ -137,45 +148,33 @@ it("additive D1 migration preserves old jobs and carries each new effort from me
           job: { id: string; reasoningEffort: string };
         }
       ).job;
-      expect(created.reasoningEffort).toBe(effort);
+      expect(created.reasoningEffort).toBe("max");
       const saved = (await getJob(env, created.id))!;
-      expect(saved.reasoningEffort).toBe(effort);
-      const compatible = await db
-        .prepare(
-          "SELECT reasoning_effort,muse_reasoning_effort FROM cms_ai_jobs WHERE id=?",
-        )
-        .bind(created.id)
-        .first();
-      expect(compatible).toEqual({
-        reasoning_effort:
-          effort === "minimal" ? "low" : effort === "xhigh" ? "high" : effort,
-        muse_reasoning_effort: ["minimal", "xhigh"].includes(effort)
-          ? effort
-          : null,
-      });
-      await runInference(
-        env,
-        site,
-        saved,
-        [{ path: "src/pages/index.astro", content: "<main />" }],
-        [],
-      );
-      expect(
-        JSON.parse(String(fetcher.mock.calls.at(-1)![1].body)).reasoning_effort,
-      ).toBe(effort);
-    }
-    await expect(
-      readMessageInput(
-        new Request("https://example.test", {
+      expect(saved.reasoningEffort).toBe("max");
+      const inference = await handleRunnerRequest(
+        new Request("https://example.test/runner/inference", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            instruction: "test",
-            reasoningEffort: "none",
+            jobId: saved.id,
+            files: [{ path: "src/pages/index.astro", content: "<main />" }],
           }),
         }),
-      ),
-    ).rejects.toThrow();
+        env,
+      );
+      expect(inference.status).toBe(200);
+      expect(await inference.json()).toMatchObject({
+        status: "responded",
+        result: { changes: [] },
+      });
+      const [endpoint, outbound] = fetcher.mock.calls.at(-1)!;
+      expect(endpoint).toBe("https://api.meta.ai/v1/responses");
+      expect(JSON.parse(String(outbound.body))).toMatchObject({
+        model: catalogModel,
+        reasoning: { effort: "max" },
+        text: { format: { strict: true } },
+      });
+    }
     await expect(
       db
         .prepare(

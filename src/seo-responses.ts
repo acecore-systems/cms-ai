@@ -84,6 +84,7 @@ export async function seoResponse(
     runId: string;
     jobId?: string;
     modelVersion?: 1 | 2 | 3 | 4 | 5;
+    batch?: boolean;
     budgetVersion?: number;
     recovery?: number;
     reviewOutput?: number;

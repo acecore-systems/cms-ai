@@ -61,7 +61,7 @@ export class SeoBudget {
       jobId: string;
       phase: string;
       model: string;
-      modelVersion?: 2 | 3 | 4 | 5;
+      modelVersion?: 2 | 3 | 4 | 5 | 6;
     },
   ) {
     if (modelAudit?.modelVersion === 3) throw new Error("seo_haiku_retired");
@@ -75,11 +75,12 @@ export class SeoBudget {
       amount > 1_000_000 ||
       !Number.isSafeInteger(deadline) ||
       deadline <= now ||
-      deadline > now + 30 * 60_000
+      deadline >
+        now + (modelAudit?.modelVersion === 6 ? 14 * 86_400_000 : 30 * 60_000)
     )
       throw new Error("seo_invalid_budget_request");
     // One transaction: a conflicting article, expired run, duplicate call or cap cannot charge/run again.
-    const results = await this.db.batch([
+    const statements = [
       this.db
         .prepare(
           "INSERT INTO seo_budget_runs(id,article_key,created_at,deadline,run_limit_micros) VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
@@ -89,7 +90,7 @@ export class SeoBudget {
         ? [
             this.db
               .prepare(
-                `INSERT INTO ${modelAudit.modelVersion === 5 ? "seo_v5_model_calls" : modelAudit.modelVersion === 4 ? "seo_muse_model_calls" : "seo_model_calls"}(call_id,job_id,phase,model,request_sha256,budget_run_id) VALUES(?,?,?,?,?,?)`,
+                `INSERT INTO ${modelAudit.modelVersion === 5 || modelAudit.modelVersion === 6 ? "seo_v5_model_calls" : modelAudit.modelVersion === 4 ? "seo_muse_model_calls" : "seo_model_calls"}(call_id,job_id,phase,model,request_sha256,budget_run_id) VALUES(?,?,?,?,?,?)`,
               )
               .bind(
                 callId,
@@ -117,7 +118,17 @@ export class SeoBudget {
           now,
           runLimit,
         ),
-    ]);
+    ];
+    if (modelAudit?.modelVersion === 6) {
+      statements.push(
+        this.db
+          .prepare(
+            "INSERT INTO seo_batch_receipts(call_id,job_id,request_sha256,status) VALUES(?,?,?,'preparing')",
+          )
+          .bind(callId, modelAudit.jobId, hash),
+      );
+    }
+    const results = await this.db.batch(statements);
     if (results.at(-1)!.meta.changes !== 1)
       throw new Error("seo_duplicate_or_conflict");
   }

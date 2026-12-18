@@ -62,42 +62,24 @@ async function setup(fail = false, canEdit = true) {
   return { dom, window, document, input, form, attach, posted };
 }
 
-it("相談専用の初期値と明示した最大値を送信する", async () => {
-  const ui = await setup(false, false);
-  try {
-    const effort = ui.form.elements.namedItem(
-      "reasoningEffort",
-    ) as HTMLSelectElement;
-    expect(effort.value).toBe("low");
-    effort.value = "max";
-    ui.attach();
-    ui.form.dispatchEvent(new ui.window.Event("submit", { cancelable: true }));
-    await vi.waitFor(() => expect(ui.posted).toHaveLength(1));
-    expect(ui.posted[0].get("reasoningEffort")).toBe("max");
-  } finally {
-    ui.window.close();
-  }
-});
-
-it("6段階を順序どおり選べる", async () => {
-  const ui = await setup();
-  try {
-    const effort = ui.form.elements.namedItem(
-      "reasoningEffort",
-    ) as HTMLSelectElement;
-    expect(Array.from(effort.options, (option) => option.value)).toEqual([
-      "minimal",
-      "low",
-      "medium",
-      "high",
-      "xhigh",
-      "max",
-    ]);
-    expect(effort.value).toBe("medium");
-  } finally {
-    ui.window.close();
-  }
-});
+it.each([false, true])(
+  "権限にかかわらず推論強度を選択・送信しない (edit=%s)",
+  async (canEdit) => {
+    const ui = await setup(false, canEdit);
+    try {
+      expect(ui.form.textContent).not.toContain("高いほど");
+      expect(ui.form.elements.namedItem("reasoningEffort")).toBeNull();
+      ui.attach();
+      ui.form.dispatchEvent(
+        new ui.window.Event("submit", { cancelable: true }),
+      );
+      await vi.waitFor(() => expect(ui.posted).toHaveLength(1));
+      expect(ui.posted[0].has("reasoningEffort")).toBe(false);
+    } finally {
+      ui.window.close();
+    }
+  },
+);
 
 describe("image composer", () => {
   it("添付のプレビュー・削除・新規会話でobject URLを解放する", async () => {
@@ -114,11 +96,12 @@ describe("image composer", () => {
       ).click();
       expect(ui.window.URL.revokeObjectURL).toHaveBeenCalledTimes(1);
       ui.attach();
-      (
-        ui.document.querySelector(
-          ".cms-ai-new-conversation",
-        ) as HTMLButtonElement
-      ).click();
+      const newConversation = ui.document.querySelector<HTMLButtonElement>(
+        ".cms-ai-new-conversation",
+      )!;
+      expect(ui.document.getElementById("cms-ai-history")?.hidden).toBe(true);
+      expect(newConversation.closest("[hidden]")).toBeNull();
+      newConversation.click();
       expect(
         ui.document.querySelectorAll(".cms-ai-attachments img"),
       ).toHaveLength(0);
@@ -136,7 +119,7 @@ describe("image composer", () => {
       );
       await vi.waitFor(() => expect(ui.posted).toHaveLength(1));
       expect(ui.posted[0].getAll("images")).toHaveLength(1);
-      expect(ui.posted[0].get("reasoningEffort")).toBe("medium");
+      expect(ui.posted[0].has("reasoningEffort")).toBe(false);
       await vi.waitFor(() =>
         expect(
           ui.document.querySelectorAll(".cms-ai-attachments img"),
