@@ -17,6 +17,11 @@
   },
   "secrets_store_secrets": [
     {
+      "binding": "CMS_AI_GITHUB_APP_PRIVATE_KEY_STORE",
+      "store_id": "f59c889c0fcc405794a34401fb09240c",
+      "secret_name": "cms-ai-production-github-app-private-key",
+    },
+    {
       "binding": "META_API_KEY_STORE",
       "store_id": "f59c889c0fcc405794a34401fb09240c",
       "secret_name": "acecore-cms-meta-api-key",

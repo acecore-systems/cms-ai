@@ -18,7 +18,9 @@ export type SeoCoordinatorBinding = {
 };
 export type AppEnv = Omit<
   Cloudflare.Env,
-  "SEO_COORDINATOR" | "SEO_SEARCH_PROVIDER"
+  | "SEO_COORDINATOR"
+  | "SEO_SEARCH_PROVIDER"
+  | "CMS_AI_GITHUB_APP_PRIVATE_KEY_STORE"
 > &
   Record<SecretName, string> & {
     CMS_AI_GITHUB_APP_PRIVATE_KEY?: string;
