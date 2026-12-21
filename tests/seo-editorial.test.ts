@@ -126,6 +126,7 @@ beforeEach(async () => {
     "0052_seo_v6_runs.sql",
     "0053_seo_batch_receipts.sql",
     "0054_seo_ember_11.sql",
+    "0056_seo_meta_background.sql",
   ])
     sql.exec(
       readFileSync(
@@ -361,7 +362,7 @@ it("recovers v6 admission after the run commits and schedules an unrecorded poll
   env.SEO_RESEARCH_ENABLED = "true";
   env.SEO_SEARCH_PROVIDER = "parallel-free";
   env.SEO_AI_MODEL = "registry";
-  env.OPENAI_API_KEY_STORE = { get: async () => "fixture-batch-key" };
+  env.META_API_KEY_STORE = { get: async () => "fixture-ember-key" };
   const deadline = now + 14 * 86_400_000;
   const underlying = env.CMS_AI_DB.batch.bind(env.CMS_AI_DB);
   // Stop after run admission commits but before the first job can be assigned.
@@ -414,7 +415,12 @@ it("recovers v6 admission after the run commits and schedules an unrecorded poll
   expect(mocks.dispatch).toHaveBeenCalledTimes(1);
 });
 
-it("resumes the same weekly runner through all five Sol Batch stages and creates one Japanese Draft", async () => {
+it.each(["ember", "legacy"])(
+  "resumes all five %s stages and creates one Japanese Draft",
+  runWeeklyProvider,
+  30_000,
+);
+async function runWeeklyProvider(provider: string) {
   now = Date.parse("2026-11-02T00:00:00Z");
   clock.mockImplementation(() => now);
   japaneseOnly = true;
@@ -422,6 +428,18 @@ it("resumes the same weekly runner through all five Sol Batch stages and creates
   env.SEO_SEARCH_PROVIDER = "parallel-free";
   env.SEO_AI_MODEL = "registry";
   env.OPENAI_API_KEY_STORE = { get: async () => "fixture-batch-key" };
+  env.META_API_KEY_STORE = { get: async () => "fixture-meta" };
+  // Emulate admission by the previous worker, which omitted the new nullable pins.
+  const prepare = env.CMS_AI_DB.prepare.bind(env.CMS_AI_DB);
+  if (provider === "legacy") {
+    env.CMS_AI_DB.prepare = (query: string) =>
+      prepare(
+        query.replace(
+          ",'gpt-6.2-sol','medium',?,?",
+          ",'gpt-6.2-sol','medium',NULLIF(?, 'muse-ember-1.1'),NULLIF(?, 'max')",
+        ),
+      );
+  }
   const weekly = "weekly-2026-11-02";
   const spec = seoSite("wiki")!;
   const repository = spec.site.repository;
@@ -450,6 +468,7 @@ it("resumes the same weekly runner through all five Sol Batch stages and creates
   const publishHead = "b".repeat(40);
   const branch = "codex/seo-" + jobId;
   const prUrl = "https://github.com/" + repository + "/pull/999";
+  const calls = new Map<string, any>();
   const uploads = new Map<string, any>();
   const batches = new Map<string, any>();
   const requestedPhases: string[] = [];
@@ -460,6 +479,28 @@ it("resumes the same weekly runner through all five Sol Batch stages and creates
   let pushes = 0;
   let drafts = 0;
   const fetcher = vi.fn(async (url: string, options?: RequestInit) => {
+    if (url === "https://api.meta.ai/v1/responses") {
+      const body = JSON.parse(String(options?.body));
+      expect(body).toMatchObject({
+        model: "muse-ember-1.1",
+        reasoning: { effort: "max" },
+        store: true,
+        background: true,
+      });
+      expect(body.tools).toBeUndefined();
+      const id = "resp_" + calls.size;
+      calls.set(id, { body, polls: 0 });
+      requestedPhases.push(body.text.format.name);
+      return Response.json({ id, status: "queued", background: true });
+    }
+    if (url.startsWith("https://api.meta.ai/v1/responses/")) {
+      const id = url.split("/").at(-1)!;
+      const line = calls.get(id)!;
+      const { model, metadata } = line.body;
+      if (!line.polls++)
+        return Response.json({ id, metadata, model, status: "in_progress" });
+      return Response.json({ ...output(line), id, model, metadata });
+    }
     if (url === "https://api.openai.com/v1/files") {
       const data = options?.body as FormData;
       const line = JSON.parse(await (data.get("file") as Blob).text());
@@ -527,6 +568,14 @@ it("resumes the same weekly runner through all five Sol Batch stages and creates
     ) {
       const id = "batch_" + /file-output(\d+)/u.exec(url)![1];
       const { input: line } = batches.get(id)!;
+      return new Response(
+        JSON.stringify({
+          custom_id: line.custom_id,
+          response: { status_code: 200, body: output(line) },
+        }) + "\n",
+      );
+    }
+    function output(line: any) {
       const phase = line.body.text.format.name;
       const input =
         phase === "seo_generation" ? null : JSON.parse(line.body.input);
@@ -595,30 +644,20 @@ it("resumes the same weekly runner through all five Sol Batch stages and creates
                         : {}),
                     })),
                   };
-      return new Response(
-        JSON.stringify({
-          custom_id: line.custom_id,
-          response: {
-            status_code: 200,
-            body: {
-              id: "resp_fixture",
-              model: "gpt-6.2-sol",
-              status: "completed",
-              usage: { input_tokens: 1000, output_tokens: 200 },
-              output: [
-                {
-                  type: "message",
-                  status: "completed",
-                  role: "assistant",
-                  content: [
-                    { type: "output_text", text: JSON.stringify(value) },
-                  ],
-                },
-              ],
-            },
+      return {
+        id: "resp_fixture",
+        model: "gpt-6.2-sol",
+        status: "completed",
+        usage: { input_tokens: 1000, output_tokens: 200 },
+        output: [
+          {
+            type: "message",
+            status: "completed",
+            role: "assistant",
+            content: [{ type: "output_text", text: JSON.stringify(value) }],
           },
-        }) + "\n",
-      );
+        ],
+      };
     }
     if (url === "https://search.parallel.ai/mcp") {
       const request = JSON.parse(String(options?.body));
@@ -782,9 +821,10 @@ it("resumes the same weekly runner through all five Sol Batch stages and creates
       "seo_generation",
       "seo_review",
     ]);
-    expect(listReads).toBe(1);
-    expect(uploads.size).toBe(5);
-    expect(batches.size).toBe(5);
+    expect(listReads).toBe(provider === "legacy" ? 1 : 0);
+    expect(calls.size).toBe(provider === "legacy" ? 0 : 5);
+    expect(uploads.size).toBe(provider === "legacy" ? 5 : 0);
+    expect(batches.size).toBe(uploads.size);
     expect(parallelSearches).toBe(1);
     expect(sourceReads).toBe(1);
     expect(pushes).toBe(1);
@@ -805,7 +845,7 @@ it("resumes the same weekly runner through all five Sol Batch stages and creates
       throw Error("fixture cleanup boundary");
     await rm(workspace, { recursive: true, force: true });
   }
-}, 30_000);
+}
 
 describe("SEO durable editorial boundary", () => {
   it.each(["valid", "foreign", "abbreviated"])(

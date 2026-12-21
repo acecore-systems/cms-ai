@@ -31,15 +31,15 @@ export function seoBatchMaximumBytes(
 }
 
 export function readSeoBatchSelection() {
-  const route = selection.features["seo.editorial.batch"];
+  const route = selection.features["seo.editorial.background"];
   if (
     selection.schema_version !== 1 ||
     !/^\d{4}-\d{2}-\d{2}\.[1-9]\d*$/u.test(selection.policy_revision) ||
-    route.profile !== "text.batch" ||
-    route.provider !== "openai" ||
-    route.api_model_id !== "gpt-6.2-sol" ||
-    route.execution_mode !== "provider_batch" ||
-    route.reasoning_effort !== "medium"
+    route.profile !== "text.background" ||
+    route.provider !== "meta" ||
+    route.api_model_id !== "muse-ember-1.1" ||
+    route.execution_mode !== "realtime" ||
+    route.reasoning_effort !== "max"
   )
     throw Error("seo_batch_policy");
   return {
@@ -51,14 +51,14 @@ export function readSeoBatchSelection() {
 
 export async function loadSeoBatchPolicy(env: AppEnv, jobId: string) {
   return env.CMS_AI_DB.prepare(
-    "SELECT r.text_model AS model,r.reasoning_effort AS effort FROM seo_v6_runs r JOIN seo_v6_jobs j USING(run_id) WHERE j.job_id=?",
+    "SELECT COALESCE(r.background_model,r.text_model) AS model,COALESCE(r.background_effort,r.reasoning_effort) AS effort FROM seo_v6_runs r JOIN seo_v6_jobs j USING(run_id) WHERE j.job_id=?",
   )
     .bind(jobId)
-    .first<{ model: string; effort: "medium" }>();
+    .first<{ model: string; effort: "medium" | "max" }>();
 }
 
 export function seoBatchPayload(
-  route: { model: string; effort: "medium" },
+  route: { model: string; effort: "medium" | "max" },
   request: Record<string, unknown>,
   phase: SeoBatchPhase,
   enforceInputLimit = true,
@@ -75,7 +75,9 @@ export function seoBatchPayload(
     throw Error("seo_batch_input");
   const payload = {
     model: route.model,
-    store: false,
+    ...(route.model === "muse-ember-1.1"
+      ? { store: true, background: true }
+      : { store: false }),
     reasoning: { effort: route.effort },
     instructions,
     input,

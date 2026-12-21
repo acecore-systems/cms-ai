@@ -176,3 +176,48 @@ describe("SEO provider Batch", () => {
     ).toThrow();
   });
 });
+
+it("checks Meta pricing, poll correlation, model and response format", async () => {
+  const payload = {
+    ...body,
+    model: "muse-ember-1.1",
+    background: true,
+    store: true,
+    reasoning: { effort: "max" },
+  };
+  const bytes = new TextEncoder().encode(JSON.stringify(payload)).length;
+  expect(seoBatchUpperCost(payload)).toBe(
+    Math.ceil(((bytes + 8192) * 7 + payload.max_output_tokens * 35) / 100),
+  );
+  expect(() =>
+    seoBatchUpperCost({ ...payload, reasoning: { effort: "medium" } }),
+  ).toThrow();
+  expect(() => seoBatchUpperCost({ ...payload, store: false })).toThrow();
+  const meta = {
+    META_API_KEY_STORE: { get: async () => "fixture" },
+  } as unknown as AppEnv;
+  const raw = {
+    ...result().response.body,
+    model: payload.model,
+    metadata: { seo_call: call, seo_input: "meta:test" },
+  };
+  const fetcher = vi.fn(async () => Response.json(raw));
+  vi.stubGlobal("fetch", fetcher);
+  await expect(
+    collectBatch(meta, raw.id, "meta:test", call, payload),
+  ).resolves.toEqual(raw);
+  await expect(
+    collectBatch(meta, raw.id, "meta:test", "wrong", payload),
+  ).rejects.toBeInstanceOf(SeoBatchTerminal);
+  await expect(
+    collectBatch(meta, raw.id, "meta:different", call, payload),
+  ).rejects.toBeInstanceOf(SeoBatchTerminal);
+  await expect(
+    collectBatch(meta, "resp_other", "meta:test", call, payload),
+  ).rejects.toBeInstanceOf(SeoBatchTerminal);
+  raw.model = "gpt-6.2-sol";
+  await expect(
+    collectBatch(meta, raw.id, "meta:test", call, payload),
+  ).rejects.toBeInstanceOf(SeoBatchTerminal);
+  vi.unstubAllGlobals();
+});
