@@ -11,6 +11,11 @@ import {
   readSeoBatchSelection,
 } from "./seo-batch-policy.ts";
 import { MUSE_MODEL } from "./meta.ts";
+import {
+  savedGuidance,
+  usesEditorialGuidance,
+  type EditorialGuidance,
+} from "./seo-editorial-guide.ts";
 import { reviewScopeVersion } from "./seo-review-scope.ts";
 import {
   prepareScopedRejection,
@@ -161,6 +166,20 @@ export const jobRow = (env: AppEnv, jobId: string) =>
     .bind(jobId)
     .first<EditorialJob>();
 const baseKey = (job: EditorialJob) => "seo-editorial/" + job.id;
+async function readAllocation(env: AppEnv, job: EditorialJob) {
+  const object = await env.CMS_AI_IMAGES.get(
+    baseKey(job) + "/eligibility-preflight.json",
+  );
+  const raw = object ? await object.text() : null;
+  if (
+    !raw ||
+    !job.input_allocation_sha256 ||
+    (await sha256(raw)) !== job.input_allocation_sha256
+  )
+    throw new Error("seo_check_evidence");
+  return JSON.parse(raw);
+}
+
 async function continuationPolicy(env: AppEnv, jobId: string) {
   const row = await continuationRow(env, jobId);
   return row ? { reviewContinuation: row.version } : {};
@@ -1180,6 +1199,12 @@ export async function handleSeoRunnerRequest(request: Request, env: AppEnv) {
               ? 2
               : 1
             : await reviewScopeVersion(env, job.id),
+          !inherited && usesEditorialGuidance(job, !!job.batch)
+            ? savedGuidance(
+                (await readAllocation(env, job)).guidance,
+                article.target.spec.cmsId,
+              )
+            : undefined,
         );
         return json({ status: "reviewed", receipt });
       } catch (error) {
@@ -1440,6 +1465,7 @@ async function claimJob(
     if (job.batch && !batchRoute) throw Error("seo_batch_policy");
     const {
       baseline,
+      guidance,
       planBytes,
       reviewBytes,
       generationInputs,
@@ -1519,6 +1545,7 @@ async function claimJob(
     ];
     const preflightRaw = JSON.stringify({
       version: 1,
+      guidance,
       ...(modelMaximum
         ? { modelVersion: job.model_version, modelMaximumMicros: modelMaximum }
         : {}),
@@ -2090,18 +2117,9 @@ async function propose(
       ? await loadResearch(env, checkContext(job, run))
       : null;
   let generationInputCap: number | undefined;
+  let guidance: EditorialGuidance | undefined;
   if (job.retrieval_contract === 2) {
-    const object = await env.CMS_AI_IMAGES.get(
-      baseKey(job) + "/eligibility-preflight.json",
-    );
-    const raw = object ? await object.text() : null;
-    if (
-      !raw ||
-      !job.input_allocation_sha256 ||
-      (await sha256(raw)) !== job.input_allocation_sha256
-    )
-      throw new Error("seo_check_evidence");
-    const saved = JSON.parse(raw);
+    const saved = await readAllocation(env, job);
     if (
       !saved ||
       saved.retrievalContract !== 2 ||
@@ -2135,6 +2153,7 @@ async function propose(
       job.budget_version,
       job.allocation_version,
     );
+    guidance = savedGuidance(saved.guidance, article.target.spec.cmsId);
     generationInputCap = saved.generationAllocation[job.next_step].maxBytes;
   }
   const transport = prepareEditorialTransport(
@@ -2142,6 +2161,7 @@ async function propose(
     job.article_path!,
     path,
     buildEditorialInstruction({
+      guidance,
       syntaxPolicy: job.generation_syntax,
       editorialScope: job.editorial_scope,
       step: job.next_step,

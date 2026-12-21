@@ -1,4 +1,5 @@
 import {
+  type EditorialGuidance,
   SEO_WRITING_GUIDE,
   SEO_JAPANESE_SCOPE_POLICY,
 } from "./seo-editorial-guide.ts";
@@ -109,6 +110,7 @@ function legacyEditorialInstruction({
 export function buildEditorialInstruction(
   input: Parameters<typeof legacyEditorialInstruction>[0] & {
     editorialScope?: 1 | 2;
+    guidance?: EditorialGuidance;
   },
 ) {
   if ((input.editorialScope ?? 1) === 1)
@@ -149,6 +151,7 @@ export function buildEditorialInstruction(
       })
       .join("\n") +
     "\n" +
-    policy
+    policy +
+    (input.guidance ? "\n" + input.guidance.text : "")
   );
 }

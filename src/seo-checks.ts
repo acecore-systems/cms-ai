@@ -32,6 +32,7 @@ import {
 } from "./seo-discovery.ts";
 import { shareText, SHARED_TEXT_INSTRUCTION } from "./seo-input-text.ts";
 import {
+  type EditorialGuidance,
   writingGuideForScope,
   SEO_JAPANESE_SCOPE_POLICY,
 } from "./seo-editorial-guide.ts";
@@ -939,6 +940,7 @@ export function buildReviewRequest(
   reviewOutput = 1,
   editorialScope: 1 | 2 = 1,
   reviewScope: 1 | 2 = 1,
+  guidance?: EditorialGuidance,
 ) {
   if (![1, 2].includes(reviewOutput) || ![1, 2].includes(reviewScope))
     throw new Error("seo_budget_version");
@@ -974,6 +976,7 @@ export function buildReviewRequest(
   const request = responseRequest(
     SHARED_TEXT_INSTRUCTION +
       (editorialScope === 2 ? SEO_JAPANESE_SCOPE_POLICY : "") +
+      (editorialScope === 2 && guidance ? "\n" + guidance.text + "\n" : "") +
       (evidence.sourceRecovery
         ? "404来歴で限定許可された既掲載公式URLをfresh本文で再検証した根拠。新規URLの追加は要求しないが、同じURLと適切な説明を全localeに保持する。取得先が200であることは支持の証明ではない。本文の適用範囲変更・矛盾を黙って補正せず、原文の意味保持と根拠が両立しなければfail。"
         : "") +
@@ -1003,6 +1006,7 @@ export async function reviewArticle(
   finalFiles: EditorialFile[],
   verifiedContinuationEvidence?: ResearchEvidence,
   reviewScope: 1 | 2 = 1,
+  guidance?: EditorialGuidance,
 ) {
   // Supplied only by the same HTTP handler after full loadContinuation validation.
   // Normal jobs continue loading their own persisted research contract.
@@ -1071,6 +1075,7 @@ export async function reviewArticle(
       context.reviewOutput,
       context.editorialScope,
       reviewScope,
+      guidance,
     );
     const response = await seoResponse(env, {
       jobId: context.jobId,

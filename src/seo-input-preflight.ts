@@ -9,6 +9,10 @@ import type { SiteConfig } from "./sites.ts";
 import type { ArticleIdentity, EditorialFile } from "./seo-content.ts";
 import { buildPlanRequest, buildReviewRequest } from "./seo-checks.ts";
 import { externalScope } from "./seo-external-sources.ts";
+import {
+  editorialGuidance,
+  usesEditorialGuidance,
+} from "./seo-editorial-guide.ts";
 import { buildEditorialInstruction } from "./seo-editorial-instruction.ts";
 import { buildSeoGenerationRequest } from "./seo-generation.ts";
 import { allocateGenerationInputs, stageBudget } from "./seo-stage-budget.ts";
@@ -99,6 +103,9 @@ export function inputPreflight(
       ),
     ).length;
   const planBytes = planInputBytes(article.source, options);
+  const guidance = usesEditorialGuidance(options, !!options.batchRoute)
+    ? editorialGuidance(article.target.spec.cmsId)
+    : undefined;
   const reviewBytes = bytes(
     buildReviewRequest(
       article,
@@ -115,6 +122,7 @@ export function inputPreflight(
       options.review_output,
       options.editorial_scope,
       options.review_scope,
+      guidance,
     ),
     "review",
   );
@@ -137,6 +145,7 @@ export function inputPreflight(
         f.path.startsWith("docs/"),
     );
     const instruction = buildEditorialInstruction({
+      guidance,
       syntaxPolicy: options.generation_syntax,
       editorialScope: options.editorial_scope,
       step,
@@ -181,6 +190,7 @@ export function inputPreflight(
   });
   return {
     baseline,
+    guidance,
     planBytes,
     reviewBytes,
     generationInputs,
