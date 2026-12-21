@@ -262,6 +262,8 @@ export function seoRepositoryReader(
   const prefix = `${GITHUB_API}/repos/${site.repository}/`;
   return async (input, init) => {
     let stage = "request_validate";
+    let forbidden:
+      { route: string; exhausted: boolean; retryAfter: boolean } | undefined;
     try {
       const url = String(input);
       if (
@@ -305,8 +307,28 @@ export function seoRepositoryReader(
       const limit = response.headers.get("x-ratelimit-limit");
       let code: SeoRepositoryReadError["code"] | undefined;
       if (response.status === 401) code = "read_authentication";
-      else if (response.status === 403) code = "read_forbidden";
-      else if (response.status === 429) code = "rate_insufficient";
+      else if (response.status === 403) {
+        code = "read_forbidden";
+        // Only label routes after validation. Never log a URL, header value or body.
+        const route = suffix.startsWith("git/trees/")
+          ? "tree"
+          : suffix.startsWith("git/blobs/")
+            ? "blob"
+            : suffix.startsWith("git/matching-refs/")
+              ? "refs"
+              : suffix === "commits/main"
+                ? "main"
+                : /^pulls\/\d+\/files(?:\?|$)/.test(suffix)
+                  ? "pull_files"
+                  : suffix.startsWith("pulls/")
+                    ? "pull"
+                    : "pulls";
+        forbidden = {
+          route,
+          exhausted: remaining === "0",
+          retryAfter: response.headers.has("retry-after"),
+        };
+      } else if (response.status === 429) code = "rate_insufficient";
       else if (!response.ok) code = "read_unavailable";
       else if (
         !remaining ||
@@ -327,6 +349,7 @@ export function seoRepositoryReader(
         JSON.stringify({
           event: "seo_repository_read_unavailable",
           stage,
+          ...forbidden,
           code:
             error instanceof SeoRepositoryReadError ? error.code : "unknown",
         }),

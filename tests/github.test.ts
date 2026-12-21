@@ -229,7 +229,12 @@ describe("SEO authenticated public repository reader", () => {
       expect(requests.length).toBeLessThanOrEqual(2);
     }
   });
-  function mock(status = 200, remaining = "4900", limit = "5000") {
+  function mock(
+    status = 200,
+    remaining = "4900",
+    limit = "5000",
+    retryAfter = false,
+  ) {
     const fn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input).endsWith("/access_tokens")) {
         expect(JSON.parse(String(init?.body))).toEqual({
@@ -255,6 +260,7 @@ describe("SEO authenticated public repository reader", () => {
         headers: {
           "x-ratelimit-limit": limit,
           "x-ratelimit-remaining": remaining,
+          ...(retryAfter ? { "retry-after": "120" } : {}),
         },
       });
     });
@@ -349,6 +355,50 @@ describe("SEO authenticated public repository reader", () => {
         code: "token_scope_mismatch",
       });
       expect(fn).toHaveBeenCalledTimes(1);
+    }
+  });
+  it("reports only bounded 403 signals without paths, credentials or header values", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      for (const [path, route, exhausted, retryAfter] of [
+        ["commits/main", "main", false, false],
+        ["git/trees/" + "a".repeat(40) + "?recursive=1", "tree", true, false],
+        ["git/blobs/" + "b".repeat(40), "blob", false, true],
+        [
+          "git/matching-refs/heads/codex/seo-" + "c".repeat(36),
+          "refs",
+          false,
+          false,
+        ],
+        ["pulls?head=private", "pulls", false, false],
+        ["pulls/123", "pull", false, false],
+        ["pulls/123/files?page=1", "pull_files", true, true],
+      ] as const) {
+        warn.mockClear();
+        const fn = mock(403, exhausted ? "0" : "4900", "5000", retryAfter);
+        await expect(
+          seoRepositoryReader(
+            env,
+            site,
+            Date.now() + 60000,
+          )(url.replace("commits/main", path)),
+        ).rejects.toMatchObject({ code: "read_forbidden" });
+        expect(fn).toHaveBeenCalledTimes(2);
+        expect(warn.mock.calls).toEqual([
+          [
+            JSON.stringify({
+              event: "seo_repository_read_unavailable",
+              stage: "repository_fetch",
+              route,
+              exhausted,
+              retryAfter,
+              code: "read_forbidden",
+            }),
+          ],
+        ]);
+      }
+    } finally {
+      warn.mockRestore();
     }
   });
   it("distinguishes fixed read permission and rate diagnostics without response values", async () => {

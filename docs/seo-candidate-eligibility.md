@@ -8,7 +8,9 @@
 
 2026-10-23の実App grant読取ではactions/metadataのみだった。初回本番read-onlyはcandidate_selection_unavailableで安全停止したがHTTP状態が未保存のため403とは断定していない。公開リソース一般の仕様だけでinstallation tokenの読取権限を十分とみなさず、App登録とinstallation両方でread権限の承認後に実確認する。
 
-失敗は従来RPC `seo_eligibility_unknown` のまま。CMS structured logの `seo_eligibility_unavailable` eventに固定codeだけを記録する。codeはtoken_authentication/token_permission_denied/token_unavailable/token_scope_mismatch、read_authentication/read_forbidden/read_unavailable、rate_evidence_missing/rate_insufficient、request_bound/unknown。token_permission_deniedはGitHubのtoken発行403/422を示し、未grant以外の発行拒否も含む。応答本文・例外全文・URL・tokenは記録しない。SEOの既存partial終了契約は変えない。
+失敗は従来RPC `seo_eligibility_unknown` のまま。CMS の `seo_eligibility_unavailable` には診断段階と固定コードを記録する。codeはtoken_authentication/token_permission_denied/token_unavailable/token_scope_mismatch、read_authentication/read_forbidden/read_unavailable、rate_evidence_missing/rate_insufficient、request_bound/unknown。token_permission_deniedはGitHubのtoken発行403/422を示し、未grant以外の発行拒否も含む。応答本文・例外全文・URL・tokenは記録しない。SEOの既存partial終了契約は変えない。
+
+GitHub の読み取りで 403 を受けた場合に限り、同じ実行の `seo_repository_read_unavailable` で API の種別（`route`）、残り回数のヘッダーが 0 だったか（`exhausted`）、再試行時刻の指定があったか（`retryAfter`）を確認する。どちらも false でも権限不足とは断定できない。URL、ヘッダーの値、本文は出力せず、自動再試行や権限の追加は行わない。
 
 1site最大100 GETとtoken発行1件、編集可能6site合計最大606 HTTP requests（新規収集1回）。site内は逐次、runnerもsite順に収集する。毎GETのrate-limit limitが5000未満、remainingが606未満、ヘッダー欠落、403/429、期限超過はunknownとする。残量検査は他taskの同時消費を予約する仕組みではない。二次制限も自動再送しない。[installationの最低5000件/時と匿名IPの60件/時](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)を混同しない。
 
