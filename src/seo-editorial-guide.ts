@@ -1,5 +1,46 @@
-// Runtime policy snapshot derived from seo-content-ops/docs/01-writing-guide.md,
-// read on 2026-10-19. Target checkout guidance is also supplied as source context.
+import policy from "./seo-writing-policy.json";
+import type { SEO_SITES } from "./sites.ts";
+
+type GuideSite = (typeof SEO_SITES)[keyof typeof SEO_SITES]["cmsId"];
+export type EditorialGuidance = { site: GuideSite; text: string };
+
+// Older DeepSeek continuations reconstruct their original requests byte for byte.
+export function usesEditorialGuidance(
+  options: {
+    editorial_scope?: number;
+    retrieval_contract: number;
+    model_version?: number;
+  },
+  batch: boolean,
+) {
+  return (
+    options.editorial_scope === 2 &&
+    options.retrieval_contract === 2 &&
+    (batch || options.model_version === 4 || options.model_version === 5)
+  );
+}
+
+export function editorialGuidance(site: GuideSite): EditorialGuidance {
+  return { site, text: policy.common + "\n" + policy.sites[site] };
+}
+
+// Only read from the job's hash-verified internal preflight. Preserve the actual
+// excerpt across deployments. Older receipts did not include this field.
+export function savedGuidance(value: unknown, site: GuideSite) {
+  if (value === undefined) return undefined;
+  const guide = value as EditorialGuidance;
+  if (
+    !guide ||
+    guide.site !== site ||
+    typeof guide.text !== "string" ||
+    !guide.text.trim() ||
+    new TextEncoder().encode(guide.text).length > 900
+  )
+    throw new Error("seo_check_evidence");
+  return guide;
+}
+
+// Legacy text is part of stored request hashes. Keep it reproducible for replay.
 export const SEO_WRITING_GUIDE = `
 共通執筆ガイド:
 想定読者と検索意図を定め、タイトル・description・導入で得られる内容を正確に示す。
