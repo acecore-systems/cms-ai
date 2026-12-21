@@ -42,10 +42,15 @@ export function seoBatchCostBound(bytes: number, output: number) {
 
 export function seoBatchUpperCost(body: Payload) {
   if (
-    body.model !== "gpt-6.2-sol" ||
-    body.store !== false ||
     !record(body.reasoning) ||
-    body.reasoning.effort !== "medium" ||
+    !(body.model === "muse-ember-1.1"
+      ? body.store === true &&
+        body.background === true &&
+        body.reasoning.effort === "max"
+      : body.model === "gpt-6.2-sol" &&
+        body.store === false &&
+        body.reasoning.effort === "medium" &&
+        (body.background === undefined || body.background === false)) ||
     Object.keys(body.reasoning).length !== 1 ||
     !record(body.text) ||
     !record(body.text.format) ||
@@ -77,15 +82,16 @@ export function seoBatchUpperCost(body: Payload) {
           "background",
         ].includes(k),
     ) ||
-    (body.truncation !== undefined && body.truncation !== "disabled") ||
-    (body.background !== undefined && body.background !== false)
+    (body.truncation !== undefined && body.truncation !== "disabled")
   )
     throw Error("seo_batch_bound");
   textSchema(body, true);
-  return seoBatchCostBound(
-    new TextEncoder().encode(JSON.stringify(body)).length,
-    body.max_output_tokens as number,
-  );
+  const bytes = new TextEncoder().encode(JSON.stringify(body)).length;
+  const limit = body.max_output_tokens as number;
+  const sol = seoBatchCostBound(bytes, limit);
+  return body.model === "muse-ember-1.1"
+    ? Math.ceil(((bytes + 8192) * 7 + limit * 35) / 100)
+    : sol;
 }
 
 async function readLimited(res: Response) {
@@ -111,8 +117,10 @@ async function readLimited(res: Response) {
 }
 
 async function request(env: AppEnv, path: string, init: RequestInit = {}) {
-  const stage =
-    path === "/files"
+  const meta = path === "/responses" || path.startsWith("/responses/");
+  const stage = meta
+    ? "background"
+    : path === "/files"
       ? "upload"
       : path === "/batches"
         ? "submit"
@@ -121,7 +129,9 @@ async function request(env: AppEnv, path: string, init: RequestInit = {}) {
           : "file_read";
   let key: string | undefined;
   try {
-    key = (await env.OPENAI_API_KEY_STORE?.get())?.trim();
+    key = (
+      await (meta ? env.META_API_KEY_STORE : env.OPENAI_API_KEY_STORE)?.get()
+    )?.trim();
     if (!key) throw Error();
   } catch {
     console.warn(
@@ -137,7 +147,7 @@ async function request(env: AppEnv, path: string, init: RequestInit = {}) {
   headers.set("Authorization", "Bearer " + key);
   let res: Response;
   try {
-    res = await fetch(url + path, {
+    res = await fetch((meta ? "https://api.meta.ai/v1" : url) + path, {
       ...init,
       headers,
       redirect: "error",
@@ -250,6 +260,7 @@ export async function findSubmittedBatch(
   callId: string,
   createdAt: number,
 ): Promise<string | null> {
+  if (inputId.startsWith("meta:")) return null; // no receipt, never repeat POST
   // Pagination starts at the newest batch. An absent result never permits a second create.
   let after = "";
   for (let page = 0; page < 20; page++) {
@@ -285,6 +296,10 @@ export async function batchCanResume(
   inputId: string,
   callId: string,
 ) {
+  if (inputId.startsWith("meta:")) {
+    const info = await readMeta(env, id, inputId, callId);
+    return !["queued", "in_progress"].includes(info.status);
+  }
   if (!batchId.test(id) || !fileId.test(inputId)) throw new SeoBatchTerminal();
   const info = parse(await request(env, "/batches/" + id));
   if (info?.id !== id || !matches(info, inputId, callId))
@@ -300,6 +315,16 @@ export async function collectBatch(
   callId: string,
   body: Payload,
 ): Promise<Record<string, unknown>> {
+  if (body.model === "muse-ember-1.1") {
+    const raw = await readMeta(env, id, inputId, callId);
+    if (["queued", "in_progress"].includes(raw.status))
+      throw new SeoBatchPending();
+    return checkedResult(
+      { custom_id: callId, response: { status_code: 200, body: raw } },
+      callId,
+      body,
+    );
+  }
   if (!batchId.test(id) || !fileId.test(inputId)) throw new SeoBatchTerminal();
   const info = parse(await request(env, "/batches/" + id));
   if (info?.id !== id || !matches(info, inputId, callId))
@@ -322,6 +347,10 @@ export async function collectBatch(
   const line = parse(
     (await request(env, "/files/" + info.output_file_id + "/content")).trim(),
   );
+  return checkedResult(line, callId, body);
+}
+
+function checkedResult(line: any, callId: string, body: Payload) {
   const raw = line?.response?.body;
   const model = String(body.model);
   if (
@@ -373,4 +402,51 @@ export async function collectBatch(
     throw new SeoBatchTerminal();
   }
   return raw;
+}
+
+const responseId = /^resp_[A-Za-z0-9_-]{1,180}$/u;
+export async function createSeoBackground(
+  env: AppEnv,
+  callId: string,
+  inputId: string,
+  payload: Payload,
+) {
+  if (!inputId.startsWith("meta:") || payload.model !== "muse-ember-1.1")
+    throw new SeoBatchTerminal();
+  const response = parse(
+    await request(env, "/responses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...payload,
+        metadata: { seo_call: callId, seo_input: inputId },
+      }),
+    }),
+  );
+  if (
+    !responseId.test(response?.id) ||
+    response.background !== true ||
+    (response.model && response.model !== payload.model)
+  )
+    throw new SeoBatchTerminal();
+  return String(response.id);
+}
+
+async function readMeta(
+  env: AppEnv,
+  id: string,
+  inputId: string,
+  callId: string,
+) {
+  if (!responseId.test(id) || !inputId.startsWith("meta:"))
+    throw new SeoBatchTerminal();
+  const info = parse(await request(env, "/responses/" + id));
+  if (
+    info?.id !== id ||
+    info.model !== "muse-ember-1.1" ||
+    info.metadata?.seo_call !== callId ||
+    info.metadata?.seo_input !== inputId
+  )
+    throw new SeoBatchTerminal();
+  return info;
 }

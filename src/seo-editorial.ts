@@ -267,7 +267,7 @@ export function seoBatchCapability(env: AppEnv) {
       enabled(env) &&
       String(env.SEO_RESEARCH_ENABLED) === "true" &&
       env.SEO_SEARCH_PROVIDER === "parallel-free" &&
-      !!env.OPENAI_API_KEY_STORE;
+      !!env.META_API_KEY_STORE;
   } catch {
     // A missing or invalid distribution keeps the new admission path disabled.
   }
@@ -447,7 +447,7 @@ export async function startEditorial(
     if (batchRoute) {
       statements.push(
         env.CMS_AI_DB.prepare(
-          "INSERT INTO seo_v6_runs(run_id,policy_revision,text_model,reasoning_effort) SELECT run_id,?,?,? FROM seo_editorial_runs WHERE run_id=? AND budget_run_id=?",
+          "INSERT INTO seo_v6_runs(run_id,policy_revision,text_model,reasoning_effort,background_model,background_effort) SELECT run_id,?,'gpt-6.2-sol','medium',?,? FROM seo_editorial_runs WHERE run_id=? AND budget_run_id=?",
         ).bind(
           batchRoute.policyRevision,
           batchRoute.model,

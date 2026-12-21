@@ -5,7 +5,11 @@ import { executeSeoBatch, SeoBatchPending } from "../src/seo-batch.ts";
 import type { AppEnv } from "../src/env.ts";
 
 afterEach(() => vi.unstubAllGlobals());
-it("recovers a lost Batch create acknowledgement without resubmitting or reserving twice", async () => {
+it.each(["legacy", "meta"])(
+  "never resubmits or reserves twice after a lost %s acknowledgement",
+  testReceipt,
+);
+async function testReceipt(provider: string) {
   const sql = new DatabaseSync(":memory:");
   try {
     sql.exec(
@@ -97,6 +101,28 @@ it("recovers a lost Batch create acknowledgement without resubmitting or reservi
         },
       },
     };
+    if (provider === "meta") {
+      Object.assign(args.payload, {
+        model: "muse-ember-1.1",
+        reasoning: { effort: "max" },
+        background: true,
+        store: true,
+      });
+      env.META_API_KEY_STORE = { get: async () => "fixture" };
+      const lost = vi.fn(async () => {
+        throw Error("lost");
+      });
+      vi.stubGlobal("fetch", lost);
+      for (let i = 0; i < 3; i++)
+        await expect(executeSeoBatch(env, args)).rejects.toBeInstanceOf(
+          SeoBatchPending,
+        );
+      expect(lost).toHaveBeenCalledTimes(1);
+      expect(
+        sql.prepare("SELECT COUNT(*) AS n,status FROM seo_budget_calls").get(),
+      ).toEqual({ n: 1, status: "reserved" });
+      return;
+    }
     const batch = {
       id: "batch_fixture",
       input_file_id: "file-input",
@@ -171,4 +197,4 @@ it("recovers a lost Batch create acknowledgement without resubmitting or reservi
   } finally {
     sql.close();
   }
-});
+}

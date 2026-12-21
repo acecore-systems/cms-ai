@@ -4,12 +4,14 @@
 
 ## モデルと予算
 
-記事の調査計画、検索結果の選定・検証、日本語原稿の生成、校閲には、共通設定の `seo.editorial.batch` を使います。現在の値は `gpt-6.2-sol`、`medium`、`provider_batch` です。外部資料の検索は既存のParallel Search、記事・引用の検証は既存のチェックを使います。週次の成果物は日本語のDraft PRです。マージ後の翻訳は各サイトの既存ジョブが担当します。v5で受付済みのジョブは保存済みの契約で処理します。
+新しい週次処理では、調査計画、検索結果の選定、資料の検証、日本語原稿の生成、校閲の5工程で共通設定の seo.editorial.background を使います。モデルは muse-ember-1.1、reasoning.effort は max です。検索は Parallel Search を継続し、記事と引用の検証を通ったものだけを日本語の Draft PR にします。サイト別の翻訳は各サイトの別ジョブです。
 
-各推論は `/v1/responses` 宛てのJSONLをFiles APIにアップロードし、OpenAIのBatch APIで受け付けます。1回あたりの処理枠は24時間です。次の工程は前の工程の承認済み出力を使います。D1で送信前に金額を予約し、既存の1実行1.25ドル、JSTの月あたり7ドルの上限を適用します。失敗・不明時も予約額を保持します。[Batch API](https://developers.openai.com/api/docs/guides/batch)・[GPT-6.2 Solの料金](https://developers.openai.com/api/docs/models/gpt-6.2-sol)
+[Meta Responses API](https://dev.meta.ai/docs/protocols/responses) に background と store を true にして送信します。入力と応答は提供元に保存されるため、公開対象の記事と検証資料以外の情報を追加しないでください。D1 は送信前に入力バイト数と余裕分、出力上限を用いて [Ember 1.1 の標準料金](https://dev.meta.ai/docs/pricing-rate-limits) で金額を予約します。従来の候補選定時の保守的な上限、1実行1.25ドルと日本時間で月7ドルの制限を維持します。失敗時も予約を取り消しません。
 
 ## 結果の回収
 
-Workerはジョブ、工程、入力のハッシュ、アップロードしたファイルとBatchのIDを保存します。受付応答を失った場合は入力ファイルと工程IDを使って同じBatchを照合します。結果取得時はID、完了状態、実行モデル、使用量、出力形式を照合し、結果を非公開R2へ保存します。保留中にGitHub Actionsの実行を終了し、後続の確認で同じ実行を再開できます。
+運用Workerからの provider_batch と WEEKLY_EDITORIAL_BATCH_ENABLED は週次非同期処理の互換用設定です。D1 の seo_v6_runs の既存列は旧契約の識別に残し、新規受付の実モデルと推論設定を background_model と background_effort に固定します。旧行の両列が NULL の場合は従来の Sol Batch で処理し、既存のファイル照合も維持します。
 
-本番反映はCMSのD1マイグレーション0052・0053、CMS Worker、対象サイトのSEO Actionの固定コミット、週次運用Workerの順に進めます。運用Workerの `WEEKLY_EDITORIAL_BATCH_ENABLED` は新規週の受付設定で、進行中ジョブの選定はD1に保存されています。
+Meta では file_id に meta: で始まる工程別の入力識別子、batch_id に応答IDを記録します。送信権の確保後は二重にPOSTしません。応答IDを記録できなかった場合は自動再送も他社への切り替えもせず、期限で未解決にします。回収時は応答ID、工程と入力の識別子、実モデル、使用量、出力形式を照合してから非公開R2に保存します。
+
+本番では既存の META_API_KEY_STORE と旧処理用の OPENAI_API_KEY_STORE を確認し、D1 0056 を適用してからWorkerを更新します。旧Workerは新しい列を読めないため、新規受付後の切り戻しでは先に処理を停止し、新規ジョブを旧Workerに引き継がせないでください。

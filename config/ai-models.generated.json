@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "policy_revision": "2026-12-09.2",
+  "policy_revision": "2026-12-21.1",
   "features": {
     "cms.editor": {
       "profile": "text.cms.low",
@@ -21,6 +21,13 @@
       "api_model_id": "gpt-6.2-sol",
       "execution_mode": "provider_batch",
       "reasoning_effort": "medium"
+    },
+    "seo.editorial.background": {
+      "profile": "text.background",
+      "provider": "meta",
+      "api_model_id": "muse-ember-1.1",
+      "execution_mode": "realtime",
+      "reasoning_effort": "max"
     }
   }
 }

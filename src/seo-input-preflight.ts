@@ -19,7 +19,7 @@ import { allocateGenerationInputs, stageBudget } from "./seo-stage-budget.ts";
 
 export type InputPreflightOptions = {
   editorial_scope?: 1 | 2;
-  batchRoute?: { model: string; effort: "medium" };
+  batchRoute?: { model: string; effort: "medium" | "max" };
   model_version?: 1 | 2 | 3 | 4 | 5;
   generation_output?: 1 | 2;
   effort_policy?: 0 | 1;

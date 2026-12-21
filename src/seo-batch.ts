@@ -3,6 +3,7 @@ import { SeoBudget, sha256 } from "./seo-budget.ts";
 import {
   uploadBatchInput,
   createBatch,
+  createSeoBackground,
   findSubmittedBatch,
   collectBatch,
   seoBatchUpperCost,
@@ -53,6 +54,11 @@ export async function executeSeoBatch(
   const resultKey = "seo-batch-results/" + callId + ".json";
   const hash = await sha256(JSON.stringify(payload));
   const amount = seoBatchUpperCost(payload);
+  const meta = payload.model === "muse-ember-1.1";
+  // Per-call identity: identical inputs in different runs must not collide on file_id.
+  const identity = meta
+    ? "meta:" + (await sha256(JSON.stringify([callId, hash])))
+    : null;
   const load = () =>
     db
       .prepare(
@@ -120,7 +126,8 @@ export async function executeSeoBatch(
   try {
     if (receipt.status === "preparing") {
       // Racing uploads have no inference side effects. Only the recorded file may be submitted.
-      const inputId = await uploadBatchInput(env, callId, payload);
+      const inputId =
+        identity ?? (await uploadBatchInput(env, callId, payload));
       const change = await db
         .prepare(
           "UPDATE seo_batch_receipts SET status='uploaded',file_id=? WHERE call_id=? AND status='preparing'",
@@ -131,6 +138,7 @@ export async function executeSeoBatch(
       receipt = { ...receipt, status: "uploaded", file_id: inputId };
     }
     const file = receipt.file_id!;
+    if (meta && file !== identity) throw new SeoBatchTerminal();
     stage = receipt.status === "uploaded" ? "submit" : "reconcile";
     if (receipt.status === "uploaded" || receipt.status === "submitting") {
       let batch: string | null;
@@ -144,7 +152,9 @@ export async function executeSeoBatch(
         if (!claim.meta.changes || Date.now() >= deadline)
           throw new SeoBatchPending();
         // Once claimed, even a crash before the HTTP response must never repeat this POST.
-        batch = await createBatch(env, file, callId);
+        batch = meta
+          ? await createSeoBackground(env, callId, file, payload)
+          : await createBatch(env, file, callId);
       } else {
         batch = await findSubmittedBatch(env, file, callId, receipt.created_at);
         if (!batch) throw new SeoBatchPending();
