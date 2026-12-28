@@ -478,9 +478,13 @@ async function runWeeklyProvider(provider: string) {
   let listReads = 0;
   let pushes = 0;
   let drafts = 0;
-  const fetcher = vi.fn(async (url: string, options?: RequestInit) => {
-    if (url === "https://api.meta.ai/v1/responses") {
-      const body = JSON.parse(String(options?.body));
+  type Target = string | Request;
+  const fetcher = vi.fn(async (url: Target, options?: RequestInit) => {
+    if (url instanceof Request) {
+      const request = url;
+      expect(request.url).toBe("https://api.meta.ai/v1/responses");
+      expect(request.redirect).toBe("manual");
+      const body = (await request.json()) as Record<string, any>;
       expect(body).toMatchObject({
         model: "muse-ember-1.1",
         reasoning: { effort: "max" },
@@ -795,7 +799,9 @@ async function runWeeklyProvider(provider: string) {
         failure,
         phases,
         requestedPhases,
-        fetches: fetcher.mock.calls.map(([url]) => url),
+        fetches: fetcher.mock.calls.map(([url]) =>
+          typeof url === "string" ? url : url.url,
+        ),
         checks: sql
           .prepare("SELECT phase,status FROM seo_editorial_checks")
           .all(),

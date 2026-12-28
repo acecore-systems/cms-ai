@@ -113,6 +113,23 @@ async function testReceipt(provider: string) {
         throw Error("lost");
       });
       vi.stubGlobal("fetch", lost);
+      const RequestImpl = Request;
+      vi.stubGlobal(
+        "Request",
+        class extends RequestImpl {
+          constructor() {
+            throw new TypeError("invalid request");
+          }
+        },
+      );
+      await expect(executeSeoBatch(env, args)).rejects.toBeInstanceOf(
+        SeoBatchPending,
+      );
+      expect(lost).not.toHaveBeenCalled();
+      expect(
+        sql.prepare("SELECT status FROM seo_batch_receipts").get(),
+      ).toEqual({ status: "uploaded" });
+      vi.stubGlobal("Request", RequestImpl);
       for (let i = 0; i < 3; i++)
         await expect(executeSeoBatch(env, args)).rejects.toBeInstanceOf(
           SeoBatchPending,
