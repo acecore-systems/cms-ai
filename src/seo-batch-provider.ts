@@ -116,7 +116,12 @@ async function readLimited(res: Response) {
   }
 }
 
-async function request(env: AppEnv, path: string, init: RequestInit = {}) {
+async function request(
+  env: AppEnv,
+  path: string,
+  init: RequestInit = {},
+  claim?: () => Promise<void>,
+) {
   const meta = path === "/responses" || path.startsWith("/responses/");
   const stage = meta
     ? "background"
@@ -145,14 +150,20 @@ async function request(env: AppEnv, path: string, init: RequestInit = {}) {
   }
   const headers = new Headers(init.headers);
   headers.set("Authorization", "Bearer " + key);
+  const endpoint = (meta ? "https://api.meta.ai/v1" : url) + path;
+  // Workers reject redirect: "error" before dispatch. Never forward credentials.
+  const options: RequestInit = {
+    ...init,
+    headers,
+    redirect: "manual",
+    signal: AbortSignal.timeout(25000),
+  };
+  // Validate the exact request before consuming the one-shot submission claim.
+  const prepared = claim ? new Request(endpoint, options) : null;
+  if (claim) await claim();
   let res: Response;
   try {
-    res = await fetch((meta ? "https://api.meta.ai/v1" : url) + path, {
-      ...init,
-      headers,
-      redirect: "error",
-      signal: AbortSignal.timeout(25000),
-    });
+    res = prepared ? await fetch(prepared) : await fetch(endpoint, options);
   } catch {
     console.warn(
       JSON.stringify({
@@ -162,6 +173,10 @@ async function request(env: AppEnv, path: string, init: RequestInit = {}) {
       }),
     );
     throw new SeoBatchPending();
+  }
+  if (res.redirected || (res.status >= 300 && res.status < 400)) {
+    await res.body?.cancel();
+    throw new SeoBatchTerminal();
   }
   if (!res.ok) {
     await res.body?.cancel();
@@ -410,18 +425,24 @@ export async function createSeoBackground(
   callId: string,
   inputId: string,
   payload: Payload,
+  claim: () => Promise<void>,
 ) {
   if (!inputId.startsWith("meta:") || payload.model !== "muse-ember-1.1")
     throw new SeoBatchTerminal();
   const response = parse(
-    await request(env, "/responses", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        ...payload,
-        metadata: { seo_call: callId, seo_input: inputId },
-      }),
-    }),
+    await request(
+      env,
+      "/responses",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...payload,
+          metadata: { seo_call: callId, seo_input: inputId },
+        }),
+      },
+      claim,
+    ),
   );
   if (
     !responseId.test(response?.id) ||

@@ -3,6 +3,7 @@ import type { AppEnv } from "../src/env.ts";
 import {
   collectBatch,
   createBatch,
+  createSeoBackground,
   uploadBatchInput,
   findSubmittedBatch,
   seoBatchCostBound,
@@ -76,9 +77,32 @@ function result() {
 }
 afterEach(() => vi.unstubAllGlobals());
 describe("SEO provider Batch", () => {
+  it("rejects redirects without following them or forwarding credentials", async () => {
+    const meta = {
+      META_API_KEY_STORE: { get: async () => "fixture" },
+    } as unknown as AppEnv;
+    const claim = vi.fn(async () => {});
+    const fetcher = vi.fn(async (request: Request) => {
+      expect(claim).toHaveBeenCalledOnce();
+      expect(request.redirect).toBe("manual");
+      return Response.redirect("https://other.invalid/", 307);
+    });
+    vi.stubGlobal("fetch", fetcher);
+    await expect(
+      createSeoBackground(
+        meta,
+        call,
+        "meta:test",
+        { model: "muse-ember-1.1" },
+        claim,
+      ),
+    ).rejects.toBeInstanceOf(SeoBatchTerminal);
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
   it("submits a single medium Responses request via Files and Batches and reconciles a lost response by its receipt", async () => {
     const fetcher = vi.fn(async (url: string, init: RequestInit) => {
       if (url.endsWith("/files")) {
+        expect(init.redirect).toBe("manual");
         const form = init.body as FormData;
         const uploaded = form.get("file") as File;
         expect(form.get("purpose")).toBe("batch");

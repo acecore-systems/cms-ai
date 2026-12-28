@@ -143,18 +143,30 @@ export async function executeSeoBatch(
     if (receipt.status === "uploaded" || receipt.status === "submitting") {
       let batch: string | null;
       if (receipt.status === "uploaded") {
-        const claim = await db
-          .prepare(
-            "UPDATE seo_batch_receipts SET status='submitting' WHERE call_id=? AND status='uploaded'",
-          )
-          .bind(callId)
-          .run();
-        if (!claim.meta.changes || Date.now() >= deadline)
-          throw new SeoBatchPending();
+        const claimSubmission = async () => {
+          if (Date.now() >= deadline) throw new SeoBatchPending();
+          const claim = await db
+            .prepare(
+              "UPDATE seo_batch_receipts SET status='submitting' WHERE call_id=? AND status='uploaded'",
+            )
+            .bind(callId)
+            .run();
+          if (!claim.meta.changes || Date.now() >= deadline)
+            throw new SeoBatchPending();
+        };
         // Once claimed, even a crash before the HTTP response must never repeat this POST.
-        batch = meta
-          ? await createSeoBackground(env, callId, file, payload)
-          : await createBatch(env, file, callId);
+        if (meta) {
+          batch = await createSeoBackground(
+            env,
+            callId,
+            file,
+            payload,
+            claimSubmission,
+          );
+        } else {
+          await claimSubmission();
+          batch = await createBatch(env, file, callId);
+        }
       } else {
         batch = await findSubmittedBatch(env, file, callId, receipt.created_at);
         if (!batch) throw new SeoBatchPending();
