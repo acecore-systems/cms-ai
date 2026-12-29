@@ -39,8 +39,8 @@ type Check = {
   model_phase: string | null;
   budget_run: string | null;
 };
-// Only a successful search can stand in for an unsent selection.
-// An unavailable page, a missing model result or an invalid response cannot.
+// Paid selection and body verification only. Reproduce the exact model
+// input from the original article, search and (where applicable) retrieved page.
 export async function verifyParallelRejection(
   env: AppEnv,
   context: CheckContext,
@@ -52,6 +52,8 @@ export async function verifyParallelRejection(
       context.siteId &&
       context.modelVersion === 5 &&
       context.batch &&
+      context.recovery === 2 &&
+      context.discoveryPolicy === 5 &&
       (await sha256(normalizeLf(source))) === context.sourceSha256,
   );
   const scope = externalScope(context.siteId, {
@@ -82,7 +84,7 @@ export async function verifyParallelRejection(
       .all<Check>()
   ).results;
   requireEvidence(
-    rows.length >= 1 &&
+    rows.length >= 2 &&
       rows.length <= 3 &&
       !(await env.CMS_AI_DB.prepare(
         "SELECT 1 FROM seo_v5_research_proofs WHERE job_id=?",
@@ -111,7 +113,6 @@ export async function verifyParallelRejection(
         manifest.value.resultKey === prefix + phase + ".json" &&
         !(await env.CMS_AI_IMAGES.get("seo-proposals/" + callId + ".json")),
     );
-    const searchOnly = phase === "discovery" && last && row.paid === null;
     if (last) {
       const failure = (await read(prefix + phase + "-failure.json")).value;
       requireEvidence(
@@ -119,11 +120,10 @@ export async function verifyParallelRejection(
           failure.callId === callId &&
           failure.responseKey === responseKey &&
           failure.code === "seo_research_insufficient" &&
-          failure.responseStored === !searchOnly &&
+          failure.responseStored === true &&
           !(await env.CMS_AI_IMAGES.get(prefix + phase + ".json")),
       );
     }
-    let responseSha256: string;
     let candidates: ReturnType<typeof selectionInput> = [];
     let searchHash: string | undefined;
     if (phase === "discovery") {
@@ -167,176 +167,147 @@ export async function verifyParallelRejection(
         new Set(candidates.map((c) => c.url)).size === candidates.length,
       );
     }
-    if (searchOnly) {
-      requireEvidence(
-        searchHash &&
-          candidates.length === 0 &&
-          !row.model &&
-          !row.receipt &&
-          !(await env.CMS_AI_IMAGES.get(responseKey)) &&
-          !(await env.CMS_AI_IMAGES.get(
-            "seo-batch-results/" + callId + ".json",
-          )),
+    requireEvidence(
+      row.paid === "complete" &&
+        row.budget_run === context.budgetRunId &&
+        row.receipt === "complete" &&
+        row.model_phase === phase &&
+        row.model === route.model &&
+        row.request_sha256 === row.charged_hash &&
+        row.receipt_hash === row.charged_hash,
+    );
+    const raw = await read(responseKey);
+    requireEvidence(
+      (await read("seo-batch-results/" + callId + ".json")).hash === raw.hash &&
+        raw.value.status === "completed" &&
+        Number.isSafeInteger(raw.value.usage?.input_tokens) &&
+        Number.isSafeInteger(raw.value.usage?.output_tokens),
+    );
+    const responseSha256 = raw.hash;
+    const value = responseText(raw.value).value;
+    if (phase === "plan") {
+      plan = parsePlan(
+        value,
+        source,
+        context.sourceSha256,
+        2,
+        context.recovery,
       );
-      responseSha256 = searchHash;
+      focusedInput(source, context.sourceSha256, plan);
+      const saved = await read(prefix + "plan.json");
+      requireEvidence(
+        saved.hash === row.result_sha256 && saved.raw === JSON.stringify(plan),
+      );
+    } else if (phase === "discovery") {
+      requireEvidence(
+        plan &&
+          candidates.length > 0 &&
+          searchHash &&
+          row.request_sha256 ===
+            (await sha256(
+              JSON.stringify(
+                seoBatchPayload(
+                  route,
+                  selectionRequest(plan, candidates),
+                  phase,
+                ),
+              ),
+            )) &&
+          Object.keys(value).sort().join() === "reason,selectedUrl,verdict" &&
+          typeof value.reason === "string" &&
+          value.reason.trim(),
+      );
+      if (last) {
+        requireEvidence(
+          value.verdict === "insufficient" && value.selectedUrl === "",
+        );
+      } else {
+        const selected = candidates.find((c) => c.url === value.selectedUrl);
+        requireEvidence(value.verdict === "selected" && selected);
+        const saved = await read(prefix + "discovery.json");
+        requireEvidence(
+          saved.hash === row.result_sha256 &&
+            saved.raw ===
+              JSON.stringify({
+                version: 1,
+                callId,
+                searchSha256: searchHash,
+                selectedUrl: selected.url,
+                title: selected.title,
+                modelResponseId: raw.value.id,
+                modelResponseSha256: raw.hash,
+              }),
+        );
+        selection = saved.value;
+      }
     } else {
       requireEvidence(
-        row.paid === "complete" &&
-          row.budget_run === context.budgetRunId &&
-          row.receipt === "complete" &&
-          row.model_phase === phase &&
-          row.model === route.model &&
-          row.request_sha256 === row.charged_hash &&
-          row.receipt_hash === row.charged_hash,
-      );
-      const raw = await read(responseKey);
-      requireEvidence(
-        (await read("seo-batch-results/" + callId + ".json")).hash ===
-          raw.hash &&
-          raw.value.status === "completed" &&
-          Number.isSafeInteger(raw.value.usage?.input_tokens) &&
-          Number.isSafeInteger(raw.value.usage?.output_tokens),
-      );
-      responseSha256 = raw.hash;
-      const value = responseText(raw.value).value;
-      if (phase === "plan") {
-        if (last) {
-          requireEvidence(
-            Object.keys(value).sort().join() ===
-              "anchors,claimId,conditions,queries,targetQuote,verdict" &&
-              value.verdict === "insufficient" &&
-              value.claimId === "" &&
-              value.targetQuote === "" &&
-              [value.conditions, value.anchors, value.queries].every(
-                (x) => Array.isArray(x) && !x.length,
-              ),
-          );
-        } else {
-          plan = parsePlan(
-            value,
-            source,
-            context.sourceSha256,
-            2,
-            context.recovery,
-          );
-          focusedInput(source, context.sourceSha256, plan);
-          const saved = await read(prefix + "plan.json");
-          requireEvidence(
-            saved.hash === row.result_sha256 &&
-              saved.raw === JSON.stringify(plan),
-          );
-        }
-      } else if (phase === "discovery") {
-        requireEvidence(
+        last &&
           plan &&
-            candidates.length > 0 &&
-            searchHash &&
-            row.request_sha256 ===
-              (await sha256(
-                JSON.stringify(
-                  seoBatchPayload(
-                    route,
-                    selectionRequest(plan, candidates),
-                    phase,
+          selection &&
+          row.input_sha256 ===
+            (await sha256(
+              JSON.stringify({
+                sourceSha256: context.sourceSha256,
+                plan,
+                selection,
+                version: 5,
+              }),
+            )) &&
+          Object.keys(value).sort().join() ===
+            "assessment,claimId,excerpt,title,url,verdict" &&
+          value.verdict === "insufficient" &&
+          value.assessment === "unverified" &&
+          value.claimId === plan.claimId &&
+          value.url === selection.selectedUrl &&
+          value.title === selection.title &&
+          typeof value.excerpt === "string",
+      );
+      const body = await env.CMS_AI_IMAGES.get(prefix + "parallel-body.bin");
+      const retrieval = (await read(prefix + "batch-retrieval.json")).value;
+      const chain = retrieval.recovery?.chains?.[0],
+        visit = chain?.visits?.[0];
+      requireEvidence(
+        body &&
+          retrieval.callId === callId &&
+          Number.isSafeInteger(retrieval.retrievedAt) &&
+          retrieval.retrievedAt > 0 &&
+          retrieval.retrievedAt < context.deadline &&
+          retrieval.retrievedAt <= Date.now() &&
+          retrieval.recovery.chains.length === 1 &&
+          chain.visits.length === 1 &&
+          visit.status === 200 &&
+          visit.url === selection.selectedUrl &&
+          visit.bytes > 0 &&
+          visit.bytes <= 262144,
+      );
+      const bytes = await body.arrayBuffer();
+      requireEvidence(
+        bytes.byteLength === visit.bytes &&
+          Array.from(
+            new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
+            (b) => b.toString(16).padStart(2, "0"),
+          ).join("") === visit.bodySha256,
+      );
+      const text = parallelVisibleText(new Uint8Array(bytes)).slice(0, 2000);
+      requireEvidence(
+        text &&
+          row.request_sha256 ===
+            (await sha256(
+              JSON.stringify(
+                seoBatchPayload(
+                  route,
+                  researchRequest(
+                    plan,
+                    selection.selectedUrl,
+                    selection.title,
+                    text,
                   ),
+                  phase,
                 ),
-              )) &&
-            Object.keys(value).sort().join() === "reason,selectedUrl,verdict" &&
-            typeof value.reason === "string" &&
-            value.reason.trim(),
-        );
-        if (last) {
-          requireEvidence(
-            value.verdict === "insufficient" && value.selectedUrl === "",
-          );
-        } else {
-          const selected = candidates.find((c) => c.url === value.selectedUrl);
-          requireEvidence(value.verdict === "selected" && selected);
-          const saved = await read(prefix + "discovery.json");
-          requireEvidence(
-            saved.hash === row.result_sha256 &&
-              saved.raw ===
-                JSON.stringify({
-                  version: 1,
-                  callId,
-                  searchSha256: searchHash,
-                  selectedUrl: selected.url,
-                  title: selected.title,
-                  modelResponseId: raw.value.id,
-                  modelResponseSha256: raw.hash,
-                }),
-          );
-          selection = saved.value;
-        }
-      } else {
-        requireEvidence(
-          last &&
-            plan &&
-            selection &&
-            row.input_sha256 ===
-              (await sha256(
-                JSON.stringify({
-                  sourceSha256: context.sourceSha256,
-                  plan,
-                  selection,
-                  version: 5,
-                }),
-              )) &&
-            Object.keys(value).sort().join() ===
-              "assessment,claimId,excerpt,title,url,verdict" &&
-            value.verdict === "insufficient" &&
-            value.assessment === "unverified" &&
-            value.claimId === plan.claimId &&
-            value.url === selection.selectedUrl &&
-            value.title === selection.title &&
-            typeof value.excerpt === "string",
-        );
-        const body = await env.CMS_AI_IMAGES.get(prefix + "parallel-body.bin");
-        const retrieval = (await read(prefix + "batch-retrieval.json")).value;
-        const chain = retrieval.recovery?.chains?.[0],
-          visit = chain?.visits?.[0];
-        requireEvidence(
-          body &&
-            retrieval.callId === callId &&
-            Number.isSafeInteger(retrieval.retrievedAt) &&
-            retrieval.retrievedAt > 0 &&
-            retrieval.retrievedAt < context.deadline &&
-            retrieval.retrievedAt <= Date.now() &&
-            retrieval.recovery.chains.length === 1 &&
-            chain.visits.length === 1 &&
-            visit.status === 200 &&
-            visit.url === selection.selectedUrl &&
-            visit.bytes > 0 &&
-            visit.bytes <= 262144,
-        );
-        const bytes = await body.arrayBuffer();
-        requireEvidence(
-          bytes.byteLength === visit.bytes &&
-            Array.from(
-              new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
-              (b) => b.toString(16).padStart(2, "0"),
-            ).join("") === visit.bodySha256,
-        );
-        const text = parallelVisibleText(new Uint8Array(bytes)).slice(0, 2000);
-        requireEvidence(
-          text &&
-            row.request_sha256 ===
-              (await sha256(
-                JSON.stringify(
-                  seoBatchPayload(
-                    route,
-                    researchRequest(
-                      plan,
-                      selection.selectedUrl,
-                      selection.title,
-                      text,
-                    ),
-                    phase,
-                  ),
-                ),
-              )),
-        );
-      }
+              ),
+            )),
+      );
     }
     calls.push({
       phase,

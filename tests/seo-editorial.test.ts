@@ -127,7 +127,7 @@ beforeEach(async () => {
     "0053_seo_batch_receipts.sql",
     "0054_seo_ember_11.sql",
     "0056_seo_meta_background.sql",
-    "0057_seo_parallel_rejection.sql",
+    "0057_seo_parallel_empty.sql",
   ])
     sql.exec(
       readFileSync(
@@ -429,6 +429,10 @@ it.each(["empty", "outside", "selection", "body", "plan"])(
 const unsafe = [
   "tampered",
   "missing-plan",
+  "missing-request",
+  "wrong-session",
+  "unrecorded-search",
+  "unexpected-batch",
   "unexpected-response",
   "warning",
   "duplicate",
@@ -746,6 +750,10 @@ async function runWeeklyProvider(provider: string, kind = "success") {
                       "empty",
                       "tampered",
                       "missing-plan",
+                      "missing-request",
+                      "wrong-session",
+                      "unrecorded-search",
+                      "unexpected-batch",
                       "unexpected-response",
                       "warning",
                       "missing-budget",
@@ -840,6 +848,31 @@ async function runWeeklyProvider(provider: string, kind = "success") {
             return Response.json({ value: "fixture" });
           if (new URL(url).pathname.endsWith("/research-reject")) {
             const pre = "seo-editorial/" + jobId + "/";
+            if (kind === "missing-request")
+              objects.delete(pre + "parallel-request.json");
+            if (kind === "unrecorded-search")
+              sql
+                .prepare("DELETE FROM seo_v5_parallel_searches WHERE job_id=?")
+                .run(jobId);
+            if (kind === "wrong-session") {
+              const key = pre + "parallel-search.json";
+              const response = JSON.parse(objects.get(key)!);
+              response.result.structuredContent.session_id = "wrong";
+              const raw = JSON.stringify(response);
+              objects.set(key, raw);
+              sql
+                .prepare(
+                  "UPDATE seo_v5_parallel_searches SET response_sha256=? WHERE job_id=?",
+                )
+                .run(await sha256(raw), jobId);
+            }
+            if (kind === "unexpected-batch")
+              objects.set(
+                "seo-batch-results/" +
+                  JSON.parse(objects.get(pre + "discovery-call.json")!).callId +
+                  ".json",
+                "{}",
+              );
             if (kind === "tampered")
               objects.set(
                 pre + "parallel-search.json",

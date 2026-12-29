@@ -1,3 +1,5 @@
+-- A provider search may finish before any model is called for discovery.
+-- Preserve paid-call accounting. Only an independently verified empty search qualifies.
 DROP TRIGGER seo_rejection_validate;
 CREATE TRIGGER seo_rejection_validate BEFORE INSERT ON seo_research_rejections BEGIN
  SELECT CASE WHEN NOT EXISTS (
@@ -20,35 +22,29 @@ CREATE TRIGGER seo_rejection_validate BEFORE INSERT ON seo_research_rejections B
    AND (
     (SELECT count(*) FROM seo_budget_calls WHERE run_id=r.budget_run_id)=(SELECT count(*) FROM seo_all_checks WHERE job_id=j.id)
     OR (
-     -- A completed Parallel search with zero eligible URLs has no paid selection.
-     j.retrieval_contract=2
+     j.retrieval_contract=2 AND j.external_sources=1 AND j.research_recovery=2
      AND (SELECT count(*) FROM seo_all_checks WHERE job_id=j.id)=2
      AND (SELECT count(*) FROM seo_budget_calls WHERE run_id=r.budget_run_id)=1
-     AND (SELECT count(*) FROM seo_v5_model_calls WHERE job_id=j.id)=1
-     AND (SELECT count(*) FROM seo_batch_receipts WHERE job_id=j.id)=1
-     AND NOT EXISTS(SELECT 1 FROM seo_v5_research_proofs WHERE job_id=j.id)
      AND json_array_length(NEW.receipt_json,'$.calls')=2
-     AND json_extract(NEW.receipt_json,'$.reason')='confirmed_insufficient'
-     AND EXISTS(
-       SELECT 1 FROM seo_editorial_checks p
-       JOIN seo_budget_calls b ON b.id=p.call_id AND b.run_id=r.budget_run_id
-       JOIN seo_v5_model_calls m ON m.call_id=p.call_id AND m.job_id=p.job_id
-       JOIN seo_batch_receipts t ON t.call_id=p.call_id AND t.job_id=p.job_id
-       WHERE p.job_id=j.id AND p.phase='plan' AND p.status='complete'
-       AND m.phase='plan' AND t.status='complete' AND b.status='complete'
-       AND b.request_sha256=m.request_sha256 AND m.request_sha256=t.request_sha256
-       AND json_extract(NEW.receipt_json,'$.calls[0].callId')=p.call_id
+     AND EXISTS (
+      SELECT 1 FROM seo_v6_jobs v
+      JOIN seo_editorial_checks p ON p.job_id=v.job_id AND p.phase='plan' AND p.status='complete'
+      JOIN seo_budget_calls b ON b.id=p.call_id AND b.run_id=r.budget_run_id AND b.status='complete'
+      JOIN seo_v5_model_calls m ON m.job_id=v.job_id AND m.call_id=b.id AND m.phase='plan' AND m.budget_run_id=b.run_id AND m.request_sha256=b.request_sha256
+      JOIN seo_batch_receipts t ON t.job_id=v.job_id AND t.call_id=b.id AND t.status='complete' AND t.request_sha256=b.request_sha256
+      JOIN seo_discovery_checks d ON d.job_id=v.job_id AND d.status='unresolved' AND d.result_sha256 IS NULL
+      JOIN seo_v5_parallel_searches s ON s.job_id=v.job_id AND s.call_id=d.call_id
+      WHERE v.job_id=j.id AND v.run_id=r.run_id AND p.call_id<>d.call_id
+       AND NOT EXISTS(SELECT 1 FROM seo_budget_calls WHERE id=d.call_id)
+       AND (SELECT count(*) FROM seo_v5_model_calls WHERE job_id=j.id)=1
+       AND (SELECT count(*) FROM seo_batch_receipts WHERE job_id=j.id)=1
+       AND p.result_sha256 IS NOT NULL
        AND json_extract(NEW.receipt_json,'$.calls[0].phase')='plan'
+       AND json_extract(NEW.receipt_json,'$.calls[0].callId')=p.call_id
        AND json_extract(NEW.receipt_json,'$.calls[0].verdict')='ready'
        AND json_extract(NEW.receipt_json,'$.calls[0].status')='completed'
-     )
-     AND EXISTS(
-       SELECT 1 FROM seo_discovery_checks d JOIN seo_v5_parallel_searches s
-       ON s.job_id=d.job_id AND s.call_id=d.call_id
-       WHERE d.job_id=j.id AND d.phase='discovery' AND d.status='unresolved'
-       AND d.result_sha256 IS NULL AND NOT EXISTS(SELECT 1 FROM seo_budget_calls WHERE id=d.call_id)
        AND json_extract(NEW.receipt_json,'$.calls[1].phase')='discovery'
-       AND json_extract(NEW.receipt_json,'$.calls[1].callId')=d.call_id
+       AND json_extract(NEW.receipt_json,'$.calls[1].callId')=s.call_id
        AND json_extract(NEW.receipt_json,'$.calls[1].responseSha256')=s.response_sha256
        AND json_extract(NEW.receipt_json,'$.calls[1].status')='completed'
        AND json_extract(NEW.receipt_json,'$.calls[1].verdict')='insufficient'

@@ -1,8 +1,13 @@
+import { verifyParallelRejection } from "./seo-parallel-rejection.ts";
 import {
   loadSourceRecovery,
   recoveryDiscovery,
 } from "./seo-source-recovery.ts";
-import { verifyParallelRejection } from "./seo-parallel-rejection.ts";
+import {
+  parallelCandidates,
+  parallelSearchEnvelope,
+} from "./seo-parallel-search.ts";
+import { selectionInput } from "./seo-parallel-flow.ts";
 import { externalScope } from "./seo-external-sources.ts";
 import { parseDiscovery, type Discovery } from "./seo-discovery.ts";
 import type { AppEnv } from "./env.ts";
@@ -28,8 +33,6 @@ export async function verifyRejectionEvidence(
   source: string,
 ) {
   if (context.contractVersion !== 2) return fail();
-  if (context.batch && context.modelVersion === 5)
-    return verifyParallelRejection(env, context, source);
   const scope =
     (context.discoveryPolicy ?? 2) >= 4
       ? externalScope(context.siteId!, {
@@ -41,9 +44,9 @@ export async function verifyRejectionEvidence(
   const table = split ? "seo_all_checks" : "seo_editorial_checks";
   const rows = (
     await env.CMS_AI_DB.prepare(
-      `SELECT c.*,b.status AS budget_status FROM ${table} c JOIN seo_budget_calls b ON b.id=c.call_id WHERE c.job_id=? AND b.run_id=? ORDER BY CASE c.phase WHEN 'plan' THEN 0 WHEN 'discovery' THEN 1 WHEN 'research' THEN 2 ELSE 3 END`,
+      `SELECT c.*,b.status AS budget_status,b.run_id AS budget_run FROM ${table} c LEFT JOIN seo_budget_calls b ON b.id=c.call_id WHERE c.job_id=? ORDER BY CASE c.phase WHEN 'plan' THEN 0 WHEN 'discovery' THEN 1 WHEN 'research' THEN 2 ELSE 3 END`,
     )
-      .bind(context.jobId, context.budgetRunId)
+      .bind(context.jobId)
       .all<any>()
   ).results;
   if (
@@ -56,19 +59,111 @@ export async function verifyRejectionEvidence(
     )
   )
     return fail();
+  // A paid selection or body check has a different request and response
+  // format from legacy web search, and must replay against the pinned route.
+  if (
+    context.batch &&
+    context.modelVersion === 5 &&
+    rows[1]?.budget_status != null
+  )
+    return verifyParallelRejection(env, context, source);
   let plan: any;
   let discovery: Discovery | undefined;
   const calls = [];
   for (let index = 0; index < rows.length; index++) {
     const row = rows[index],
       last = index === rows.length - 1;
+    // The discovery call ID also identifies a free Parallel search. A search
+    // yielding no eligible URLs never reserves or submits a selection model.
+    if (row.budget_status === null && row.phase === "discovery") {
+      if (
+        !last ||
+        !split ||
+        !plan ||
+        !scope ||
+        !context.batch ||
+        context.modelVersion !== 5 ||
+        context.recovery !== 2 ||
+        row.status !== "unresolved" ||
+        row.result_sha256 !== null
+      )
+        return fail();
+      const receipt = await env.CMS_AI_DB.prepare(
+        "SELECT request_sha256,response_sha256 FROM seo_v5_parallel_searches WHERE job_id=? AND call_id=?",
+      )
+        .bind(context.jobId, row.call_id)
+        .first<{ request_sha256: string; response_sha256: string }>();
+      if (!receipt) return fail();
+      const [manifest, failure, request, search] = await Promise.all(
+        [
+          "discovery-call",
+          "discovery-failure",
+          "parallel-request",
+          "parallel-search",
+        ].map((n) => read(env, key(context.jobId, n))),
+      );
+      const expectedInput = JSON.stringify({
+        sourceSha256: context.sourceSha256,
+        plan,
+        scope,
+        version: 5,
+      });
+      const responseKey = "seo-responses/" + row.call_id + ".json";
+      if (
+        manifest.value.phase !== "discovery" ||
+        manifest.value.callId !== row.call_id ||
+        manifest.value.inputSha256 !== row.input_sha256 ||
+        (await sha256(expectedInput)) !== row.input_sha256 ||
+        manifest.value.responseKey !== responseKey ||
+        manifest.value.resultKey !== key(context.jobId, "discovery") ||
+        failure.value.phase !== "discovery" ||
+        failure.value.callId !== row.call_id ||
+        failure.value.code !== "seo_research_insufficient" ||
+        failure.value.responseStored !== false ||
+        failure.value.responseKey !== responseKey ||
+        request.hash !== receipt.request_sha256 ||
+        search.hash !== receipt.response_sha256 ||
+        request.raw !==
+          JSON.stringify(parallelSearchEnvelope(plan.queries, row.call_id)) ||
+        search.value?.result?.structuredContent?.session_id !== row.call_id ||
+        selectionInput(
+          parallelCandidates(
+            search.value,
+            source,
+            scope,
+            context.referencePolicy ?? 1,
+          ),
+        ).length !== 0 ||
+        (await env.CMS_AI_IMAGES.get(responseKey)) ||
+        (await env.CMS_AI_IMAGES.get(
+          "seo-batch-results/" + row.call_id + ".json",
+        )) ||
+        (await env.CMS_AI_IMAGES.get(key(context.jobId, "discovery"))) ||
+        (await env.CMS_AI_IMAGES.get("seo-proposals/" + row.call_id + ".json"))
+      )
+        return fail();
+      calls.push({
+        phase: "discovery",
+        callId: row.call_id,
+        responseSha256: search.hash,
+        manifestSha256: manifest.hash,
+        status: "completed",
+        verdict: "insufficient",
+      });
+      continue;
+    }
     if (
+      row.budget_run !== context.budgetRunId ||
       row.budget_status !== "complete" ||
       row.status !== (last ? "unresolved" : "complete")
     )
       return fail();
     const raw = await read(env, `seo-responses/${row.call_id}.json`);
     if (
+      (context.batch &&
+        context.modelVersion === 5 &&
+        (await read(env, "seo-batch-results/" + row.call_id + ".json")).hash !==
+          raw.hash) ||
       raw.value.status !== "completed" ||
       !Number.isSafeInteger(raw.value.usage?.input_tokens) ||
       !Number.isSafeInteger(raw.value.usage?.output_tokens)
@@ -376,8 +471,8 @@ export async function finalizeRejection(
           sourceSha256: job.source_sha256,
           deadline: run.deadline,
           contractVersion: 2,
-          modelVersion: job.model_version,
           batch: !!job.batch,
+          modelVersion: job.model_version,
           retrievalVersion: job.retrieval_contract,
           researchContext: job.research_context,
           recovery: job.research_recovery,
