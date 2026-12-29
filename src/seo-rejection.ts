@@ -1,3 +1,4 @@
+import { verifyParallelRejection } from "./seo-parallel-rejection.ts";
 import {
   loadSourceRecovery,
   recoveryDiscovery,
@@ -58,6 +59,14 @@ export async function verifyRejectionEvidence(
     )
   )
     return fail();
+  // A paid selection or body check has a different request and response
+  // format from legacy web search, and must replay against the pinned route.
+  if (
+    context.batch &&
+    context.modelVersion === 5 &&
+    rows[1]?.budget_status != null
+  )
+    return verifyParallelRejection(env, context, source);
   let plan: any;
   let discovery: Discovery | undefined;
   const calls = [];
@@ -126,6 +135,9 @@ export async function verifyRejectionEvidence(
           ),
         ).length !== 0 ||
         (await env.CMS_AI_IMAGES.get(responseKey)) ||
+        (await env.CMS_AI_IMAGES.get(
+          "seo-batch-results/" + row.call_id + ".json",
+        )) ||
         (await env.CMS_AI_IMAGES.get(key(context.jobId, "discovery"))) ||
         (await env.CMS_AI_IMAGES.get("seo-proposals/" + row.call_id + ".json"))
       )
@@ -148,6 +160,10 @@ export async function verifyRejectionEvidence(
       return fail();
     const raw = await read(env, `seo-responses/${row.call_id}.json`);
     if (
+      (context.batch &&
+        context.modelVersion === 5 &&
+        (await read(env, "seo-batch-results/" + row.call_id + ".json")).hash !==
+          raw.hash) ||
       raw.value.status !== "completed" ||
       !Number.isSafeInteger(raw.value.usage?.input_tokens) ||
       !Number.isSafeInteger(raw.value.usage?.output_tokens)
