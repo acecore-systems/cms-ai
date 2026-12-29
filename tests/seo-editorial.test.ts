@@ -127,6 +127,7 @@ beforeEach(async () => {
     "0053_seo_batch_receipts.sql",
     "0054_seo_ember_11.sql",
     "0056_seo_meta_background.sql",
+    "0057_seo_parallel_rejection.sql",
   ])
     sql.exec(
       readFileSync(
@@ -420,7 +421,30 @@ it.each(["ember", "legacy"])(
   runWeeklyProvider,
   30_000,
 );
-async function runWeeklyProvider(provider: string) {
+it.each(["empty", "outside", "selection", "body", "plan"])(
+  "advances on confirmed %s insufficiency without generating or publishing",
+  async (kind) => runWeeklyProvider("ember", kind),
+  30_000,
+);
+const unsafe = [
+  "tampered",
+  "missing-plan",
+  "unexpected-response",
+  "warning",
+  "duplicate",
+  "wrong-selection",
+  "fetch-failure",
+  "bad-research",
+  "missing-budget",
+  "wrong-hash",
+  "existing-branch",
+];
+it.each(unsafe)(
+  "does not advance on %s even when generation has not started",
+  async (kind) => runWeeklyProvider("ember", kind),
+  30_000,
+);
+async function runWeeklyProvider(provider: string, kind = "success") {
   now = Date.parse("2026-11-02T00:00:00Z");
   clock.mockImplementation(() => now);
   japaneseOnly = true;
@@ -465,6 +489,8 @@ async function runWeeklyProvider(provider: string) {
   );
   expect(newJob.status).toBe("started");
   const jobId = newJob.jobId!;
+  const rejected = vi.fn(async () => ({ status: "recorded" }));
+  (env.SEO_COORDINATOR as any).rejectResearch = rejected;
   const publishHead = "b".repeat(40);
   const branch = "codex/seo-" + jobId;
   const prUrl = "https://github.com/" + repository + "/pull/999";
@@ -473,6 +499,7 @@ async function runWeeklyProvider(provider: string) {
   const batches = new Map<string, any>();
   const requestedPhases: string[] = [];
   let parallelSearches = 0;
+  let refusedForgedReceipt = false;
   let sourceReads = 0;
   let responseLost = false;
   let listReads = 0;
@@ -584,70 +611,97 @@ async function runWeeklyProvider(provider: string) {
       const input =
         phase === "seo_generation" ? null : JSON.parse(line.body.input);
       const value =
-        phase === "seo_plan"
+        kind === "plan" && phase === "seo_plan"
           ? {
-              verdict: "ready",
-              claimId: input.claims[0].id,
-              targetQuote: input.claims[0].contextParts.find(
-                (part: any) => part.selectable,
-              ).quote,
-              conditions: [
-                input.claims[0].contextParts.find(
-                  (part: any) => part.selectable,
-                ).quote,
-              ],
-              anchors: ["Original"],
-              queries: ["Original article guide"],
+              verdict: "insufficient",
+              claimId: "",
+              targetQuote: "",
+              conditions: [],
+              anchors: [],
+              queries: [],
             }
-          : phase === "seo_discovery"
+          : ["selection", "wrong-selection"].includes(kind) &&
+              phase === "seo_discovery"
             ? {
-                verdict: "selected",
-                selectedUrl: reference,
-                reason: "Official documentation",
+                verdict: "insufficient",
+                selectedUrl: kind === "wrong-selection" ? reference : "",
+                reason: "No primary source",
               }
-            : phase === "seo_research"
+            : ["body", "bad-research"].includes(kind) &&
+                phase === "seo_research"
               ? {
-                  verdict: "verified",
-                  assessment: "supports",
-                  claimId: input.plan.claimId,
+                  verdict: "insufficient",
+                  assessment: "unverified",
+                  claimId:
+                    kind === "bad-research" ? "wrong" : input.plan.claimId,
                   url: reference,
                   title: "Guide",
-                  excerpt,
+                  excerpt: "",
                 }
-              : phase === "seo_generation"
+              : phase === "seo_plan"
                 ? {
-                    changes: [
-                      {
-                        path,
-                        content:
-                          original
-                            .replace(
-                              /^(date|author|image|lastUpdated):.*\n/gm,
-                              "",
-                            )
-                            .replaceAll("Original", "Revised") +
-                          "\n[Reference](" +
-                          reference +
-                          ")\n",
-                        reason: "copy",
-                      },
+                    verdict: "ready",
+                    claimId: input.claims[0].id,
+                    targetQuote: input.claims[0].contextParts.find(
+                      (part: any) => part.selectable,
+                    ).quote,
+                    conditions: [
+                      input.claims[0].contextParts.find(
+                        (part: any) => part.selectable,
+                      ).quote,
                     ],
-                    clarification: "",
-                    summary: "改訂案",
+                    anchors: ["Original"],
+                    queries: ["Original article guide"],
                   }
-                : {
-                    verdict: "pass",
-                    files: input.files.map((file: any) => ({
-                      path: file.path,
-                      meaningPreserved: true,
-                      naturalLanguage: true,
-                      referencesSupported: true,
-                      issues: [],
-                      ...(input.reviewScope === 2
-                        ? { baselineIssues: [] }
-                        : {}),
-                    })),
-                  };
+                : phase === "seo_discovery"
+                  ? {
+                      verdict: "selected",
+                      selectedUrl: reference,
+                      reason: "Official documentation",
+                    }
+                  : phase === "seo_research"
+                    ? {
+                        verdict: "verified",
+                        assessment: "supports",
+                        claimId: input.plan.claimId,
+                        url: reference,
+                        title: "Guide",
+                        excerpt,
+                      }
+                    : phase === "seo_generation"
+                      ? {
+                          changes: [
+                            {
+                              path,
+                              content:
+                                original
+                                  .replace(
+                                    /^(date|author|image|lastUpdated):.*\n/gm,
+                                    "",
+                                  )
+                                  .replaceAll("Original", "Revised") +
+                                "\n[Reference](" +
+                                reference +
+                                ")\n",
+                              reason: "copy",
+                            },
+                          ],
+                          clarification: "",
+                          summary: "改訂案",
+                        }
+                      : {
+                          verdict: "pass",
+                          files: input.files.map((file: any) => ({
+                            path: file.path,
+                            meaningPreserved: true,
+                            naturalLanguage: true,
+                            referencesSupported: true,
+                            issues: [],
+                            ...(input.reviewScope === 2
+                              ? { baselineIssues: [] }
+                              : {}),
+                          })),
+                        };
       return {
         id: "resp_fixture",
         model: "gpt-6.2-sol",
@@ -680,20 +734,42 @@ async function runWeeklyProvider(provider: string) {
           structuredContent: {
             search_id: "search_fixture",
             session_id: request.params.arguments.session_id,
-            warnings: null,
-            results: [
-              {
-                url: reference,
-                title: "Guide",
-                excerpts: ["Original article guide"],
-              },
-            ],
+            warnings: kind === "warning" ? ["partial"] : null,
+            results:
+              kind === "duplicate"
+                ? Array(2).fill({
+                    url: reference,
+                    title: "Guide",
+                    excerpts: [],
+                  })
+                : [
+                      "empty",
+                      "tampered",
+                      "missing-plan",
+                      "unexpected-response",
+                      "warning",
+                      "missing-budget",
+                      "wrong-hash",
+                      "existing-branch",
+                    ].includes(kind)
+                  ? []
+                  : [
+                      {
+                        url:
+                          kind === "outside"
+                            ? "https://unlisted.example/docs/"
+                            : reference,
+                        title: "Guide",
+                        excerpts: ["Original article guide"],
+                      },
+                    ],
           },
         },
       });
     }
     if (url === reference) {
       sourceReads++;
+      if (kind === "fetch-failure") return new Response(null, { status: 503 });
       return new Response("<html><main><p>" + excerpt + "</p></main></html>", {
         headers: { "content-type": "text/html" },
       });
@@ -736,6 +812,12 @@ async function runWeeklyProvider(provider: string) {
         },
         execute: async (command: string, args: string[]) => {
           if (command === "git" && args[0] === "push") pushes++;
+          if (
+            kind === "existing-branch" &&
+            args[0] === "ls-remote" &&
+            objects.has("seo-editorial/" + jobId + "/rejection-offer.json")
+          )
+            return { stdout: "exists" };
           return {
             stdout:
               command !== "git"
@@ -756,6 +838,49 @@ async function runWeeklyProvider(provider: string) {
         fetch: async (url: string | URL, opts: RequestInit) => {
           if (new URL(url).hostname === "token.example.test")
             return Response.json({ value: "fixture" });
+          if (new URL(url).pathname.endsWith("/research-reject")) {
+            const pre = "seo-editorial/" + jobId + "/";
+            if (kind === "tampered")
+              objects.set(
+                pre + "parallel-search.json",
+                objects.get(pre + "parallel-search.json") + " ",
+              );
+            if (kind === "missing-plan") objects.delete(pre + "plan.json");
+            if (kind === "unexpected-response")
+              objects.set(
+                "seo-responses/" +
+                  JSON.parse(objects.get(pre + "discovery-call.json")!).callId +
+                  ".json",
+                "{}",
+              );
+            if (kind === "missing-budget")
+              objects.delete(
+                "seo-batch-results/" +
+                  JSON.parse(objects.get(pre + "plan-call.json")!).callId +
+                  ".json",
+              );
+            if (kind === "wrong-hash") {
+              const offer = JSON.parse(
+                objects.get(pre + "rejection-offer.json")!,
+              );
+              offer.calls[1].responseSha256 = "0".repeat(64);
+              const testReceipt = JSON.stringify({
+                ...offer,
+                reason: "confirmed_insufficient",
+                baseSha,
+                githubRunId: "100",
+              });
+              expect(() =>
+                sql
+                  .prepare(
+                    "INSERT INTO seo_research_rejections VALUES(?,?,?,?,?)",
+                  )
+                  .run(jobId, weekly, "a".repeat(64), testReceipt, now),
+              ).toThrow("seo_rejection_state");
+              refusedForgedReceipt = true;
+              objects.set(pre + "rejection-offer.json", testReceipt);
+            }
+          }
           return handleSeoRunnerRequest(new Request(url, opts), env);
         },
       });
@@ -793,6 +918,53 @@ async function runWeeklyProvider(provider: string) {
     const failure = [...objects.entries()].filter(([key]) =>
       key.endsWith("/failure.json"),
     );
+    if (unsafe.includes(kind)) {
+      if (kind === "wrong-hash") expect(refusedForgedReceipt).toBe(true);
+      expect(result, JSON.stringify(failure)).toMatchObject({
+        status: "unresolved",
+      });
+      expect(rejected).not.toHaveBeenCalled();
+      expect(
+        sql.prepare("SELECT count(*) n FROM seo_research_rejections").get()?.n,
+      ).toBe(0);
+      expect(requestedPhases).not.toContain("seo_generation");
+      expect([parallelSearches, pushes, drafts]).toEqual([1, 0, 0]);
+      return;
+    }
+    if (kind !== "success") {
+      expect(result, JSON.stringify(failure)).toMatchObject({
+        status: "research_rejected",
+      });
+      expect(rejected).toHaveBeenCalledTimes(1);
+      const receipt = JSON.parse(
+        String(
+          sql.prepare("SELECT receipt_json FROM seo_research_rejections").get()
+            ?.receipt_json,
+        ),
+      );
+      expect(receipt.calls.at(-1).verdict).toBe("insufficient");
+      const expected = kind === "body" ? 3 : kind === "selection" ? 2 : 1;
+      expect(requestedPhases).toEqual(
+        ["seo_plan", "seo_discovery", "seo_research"].slice(0, expected),
+      );
+      expect(
+        sql.prepare("SELECT count(*) n FROM seo_budget_calls").get()?.n,
+      ).toBe(expected);
+      expect(parallelSearches).toBe(kind === "plan" ? 0 : 1);
+      if (kind === "empty" || kind === "outside") {
+        expect(receipt.calls[1].responseSha256).toBe(
+          sql
+            .prepare("SELECT response_sha256 FROM seo_v5_parallel_searches")
+            .get()?.response_sha256,
+        );
+      }
+      expect(sourceReads).toBe(kind === "body" ? 1 : 0);
+      expect([pushes, drafts]).toEqual([0, 0]);
+      expect((await editorialStatus(env, { runId: weekly })).status).toBe(
+        "research_rejected",
+      );
+      return;
+    }
     expect(
       result,
       JSON.stringify({

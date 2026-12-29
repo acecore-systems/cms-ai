@@ -2,6 +2,7 @@ import {
   loadSourceRecovery,
   recoveryDiscovery,
 } from "./seo-source-recovery.ts";
+import { verifyParallelRejection } from "./seo-parallel-rejection.ts";
 import { externalScope } from "./seo-external-sources.ts";
 import { parseDiscovery, type Discovery } from "./seo-discovery.ts";
 import type { AppEnv } from "./env.ts";
@@ -27,6 +28,8 @@ export async function verifyRejectionEvidence(
   source: string,
 ) {
   if (context.contractVersion !== 2) return fail();
+  if (context.batch && context.modelVersion === 5)
+    return verifyParallelRejection(env, context, source);
   const scope =
     (context.discoveryPolicy ?? 2) >= 4
       ? externalScope(context.siteId!, {
@@ -373,6 +376,8 @@ export async function finalizeRejection(
           sourceSha256: job.source_sha256,
           deadline: run.deadline,
           contractVersion: 2,
+          modelVersion: job.model_version,
+          batch: !!job.batch,
           retrievalVersion: job.retrieval_contract,
           researchContext: job.research_context,
           recovery: job.research_recovery,
