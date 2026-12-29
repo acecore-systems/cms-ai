@@ -127,6 +127,7 @@ beforeEach(async () => {
     "0053_seo_batch_receipts.sql",
     "0054_seo_ember_11.sql",
     "0056_seo_meta_background.sql",
+    "0057_seo_parallel_empty.sql",
   ])
     sql.exec(
       readFileSync(
@@ -420,7 +421,23 @@ it.each(["ember", "legacy"])(
   runWeeklyProvider,
   30_000,
 );
+const invalidSearch = [
+  "altered",
+  "ambiguous",
+  "unexpected-response",
+  "missing-request",
+  "wrong-session",
+  "unrecorded-search",
+];
+it.each(["empty", "filtered", ...invalidSearch])(
+  "verifies free Parallel discovery independently of paid checks (%s)",
+  runWeeklyProvider,
+  30000,
+);
 async function runWeeklyProvider(provider: string) {
+  const empty = ["empty", "filtered", ...invalidSearch].includes(provider);
+  const rejectResearch = vi.fn(async () => ({ status: "recorded" }));
+  if (empty) (env.SEO_COORDINATOR as any).rejectResearch = rejectResearch;
   now = Date.parse("2026-11-02T00:00:00Z");
   clock.mockImplementation(() => now);
   japaneseOnly = true;
@@ -681,13 +698,20 @@ async function runWeeklyProvider(provider: string) {
             search_id: "search_fixture",
             session_id: request.params.arguments.session_id,
             warnings: null,
-            results: [
-              {
-                url: reference,
-                title: "Guide",
-                excerpts: ["Original article guide"],
-              },
-            ],
+            results:
+              provider === "empty"
+                ? []
+                : Array.from(
+                    { length: provider === "ambiguous" ? 2 : 1 },
+                    () => ({
+                      url:
+                        empty && provider !== "ambiguous"
+                          ? "https://example.invalid/not-approved/"
+                          : reference,
+                      title: "Guide",
+                      excerpts: ["Original article guide"],
+                    }),
+                  ),
           },
         },
       });
@@ -756,6 +780,37 @@ async function runWeeklyProvider(provider: string) {
         fetch: async (url: string | URL, opts: RequestInit) => {
           if (new URL(url).hostname === "token.example.test")
             return Response.json({ value: "fixture" });
+          if (
+            invalidSearch.includes(provider) &&
+            String(url).endsWith("/research-reject")
+          ) {
+            const path = "seo-editorial/" + jobId + "/";
+            const k = path + "parallel-search.json";
+            if (provider === "altered") objects.set(k, objects.get(k)! + " ");
+            if (provider === "unexpected-response")
+              objects.set(
+                JSON.parse(objects.get(path + "discovery-call.json")!)
+                  .responseKey,
+                "{}",
+              );
+            if (provider === "missing-request")
+              objects.delete(path + "parallel-request.json");
+            if (provider === "wrong-session") {
+              const response = JSON.parse(objects.get(k)!);
+              response.result.structuredContent.session_id = "wrong";
+              const raw = JSON.stringify(response);
+              objects.set(k, raw);
+              sql
+                .prepare(
+                  "UPDATE seo_v5_parallel_searches SET response_sha256=? WHERE job_id=?",
+                )
+                .run(await sha256(raw), jobId);
+            }
+            if (provider === "unrecorded-search")
+              sql
+                .prepare("DELETE FROM seo_v5_parallel_searches WHERE job_id=?")
+                .run(jobId);
+          }
           return handleSeoRunnerRequest(new Request(url, opts), env);
         },
       });
@@ -789,6 +844,47 @@ async function runWeeklyProvider(provider: string) {
         result.nextPollAfter,
         now + (attempt === 1 ? 86_400_000 : 60_000),
       );
+    }
+    if (empty) {
+      expect(parallelSearches).toBe(1);
+      expect(pushes + drafts + sourceReads).toBe(0);
+      expect(requestedPhases).toEqual(["seo_plan"]);
+      expect(
+        sql.prepare("SELECT count(*) n FROM seo_budget_calls").get()?.n,
+      ).toBe(1);
+      const path = "seo-editorial/" + jobId + "/";
+      if (invalidSearch.includes(provider)) {
+        expect(result.status).toBe("unresolved");
+        expect(objects.has(path + "rejection-offer.json")).toBe(
+          provider !== "ambiguous",
+        );
+        expect(rejectResearch).not.toHaveBeenCalled();
+        expect(
+          sql.prepare("SELECT count(*) n FROM seo_research_rejections").get()
+            ?.n,
+        ).toBe(0);
+        return;
+      }
+      expect(result.status).toBe("research_rejected");
+      expect(rejectResearch).toHaveBeenCalledOnce();
+      const receipt = JSON.parse(objects.get(path + "rejection.json")!);
+      expect(receipt.calls).toMatchObject([
+        { phase: "plan", verdict: "ready" },
+        {
+          phase: "discovery",
+          verdict: "insufficient",
+          responseSha256: await sha256(
+            objects.get(path + "parallel-search.json")!,
+          ),
+        },
+      ]);
+      expect(
+        objects.has("seo-responses/" + receipt.calls[1].callId + ".json"),
+      ).toBe(false);
+      expect((await editorialStatus(env, { runId: weekly })).status).toBe(
+        "research_rejected",
+      );
+      return;
     }
     const failure = [...objects.entries()].filter(([key]) =>
       key.endsWith("/failure.json"),

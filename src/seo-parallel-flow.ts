@@ -56,7 +56,7 @@ const researchSchema = obj({
   title: str,
   excerpt: str,
 });
-const selectionInput = (candidates: any[]) =>
+export const selectionInput = (candidates: any[]) =>
   candidates
     .filter((c) => c.title.length <= 300)
     .slice(0, 5)
